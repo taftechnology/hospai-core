@@ -33,7 +33,10 @@
     "check:resolve-property-prefetch": "node scripts/check-resolve-property-prefetch.mjs",
     "demo:seed": "node scripts/demo-seed.mjs",
     "demo:reset": "node scripts/demo-reset.mjs",
-    "smoke:staging": "node scripts/smoke-staging.mjs"
+    "smoke:staging": "node scripts/smoke-staging.mjs",
+    "preflight:production": "node scripts/production-preflight.mjs",
+    "smoke:production": "node scripts/smoke-production.mjs",
+    "test:production-deploy": "node --test scripts/lib/production-deploy.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

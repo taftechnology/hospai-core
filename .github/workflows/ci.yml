@@ -35,6 +35,7 @@ jobs:
       - run: pnpm check:purge
       - run: pnpm check:error-mapper-singleton
       - run: pnpm check:resolve-property-prefetch
+      - run: pnpm test:production-deploy
       - run: node scripts/module-manifests-check.mjs --self-test
       - run: node scripts/purge-check.mjs --self-test
       - run: node scripts/forbidden-body-check.mjs --self-test

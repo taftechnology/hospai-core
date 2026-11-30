@@ -301,7 +301,7 @@ import { COPILOT_HIDDEN_NAME, guestRefsOf, nameFromBatchEntry, scrubGuestRefs } 
 import { runCopilot, type CopilotToolOutcome } from './copilot-run.js';
 import type { OrgEntitlementDO } from './org-entitlement-do.js';
 import { authorizedParties, resolveActor, requirePermission, type Actor } from './auth.js';
-import { applySecurityHeaders } from '@hospai/http-security';
+import { secureResponse } from './security-headers.js';
 import { isScanContentType, scanFilename, sha256Hex } from './guest-documents.js';
 import { parseRequestJson } from './parse-request-json.js';
 import {
@@ -15342,7 +15342,7 @@ export async function handleV1(
   env: PmsEnv,
   observability: ObservabilityContext,
 ): Promise<Response> {
-  const secured = (response: Response) => applySecurityHeaders(response, request);
+  const secured = (response: Response) => secureResponse(response, request, env);
   const url = new URL(request.url);
   const found = findRoute(request.method, url.pathname);
   if (!found) return secured(json({ error: 'not_found' }, 404));

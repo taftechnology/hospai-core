@@ -109,8 +109,9 @@ The summary of a failed run says which of these applies. A job timeout or cancel
   workflow as a new run (applying migrations again is safe: applied ones are skipped). Do not restore the
   database just because a deploy step failed.
 - **After the deploy** (the smoke failed): both Workers are live. Find which check failed (the log names it
-  and says why, without response bodies). A CSP failure on the Clerk origin is a real defect (see below);
-  fix forward with a new commit, or roll the Worker back (next section).
+  and says why, without response bodies). A CSP failure on the Clerk origin means the live Worker is not
+  using the key in this commit's config (see the last section). Check that the new version is the one
+  serving the site, then fix forward with a new commit, or roll the Worker back (next section).
 
 ## Rollback limits
 
@@ -121,9 +122,34 @@ The summary of a failed run says which of these applies. A job timeout or cancel
   data inside Durable Objects, so it can leave the two out of step. Use it only on the owner's explicit
   decision, after looking at what would be lost. Time Travel itself is untested here.
 
-## Known problem to fix before the first run
+## Sign-in and the Content-Security-Policy
 
-The hotel app's Content-Security-Policy still hard-codes staging's Clerk origin
-(`DEFAULT_SCRIPT_ORIGINS` in `packages/http-security`), so with a production key the sign-in script would
-be blocked. The smoke checks exactly this and will fail until the hotel Worker builds its CSP from its own
-`CLERK_PUBLISHABLE_KEY`, as the Ops Console already does.
+Both Workers build their Content-Security-Policy from their own `CLERK_PUBLISHABLE_KEY`: the Clerk
+origin in that key, plus Cloudflare Turnstile, in both `script-src` and `connect-src`. No other
+environment's Clerk host is ever listed. If a key is missing or invalid, only Turnstile is allowed, so
+sign-in fails closed: the browser blocks Clerk's script.
+
+Two checks cover the key, and neither proves that it works:
+
+- **Before the deploy**, the preflight rejects a missing key, a test key, a staging key, the same key in
+  both apps, and a key whose domain does not match the app's address.
+- **After the deploy**, the smoke checks that each live site allows the Clerk origin in the key from this
+  commit's config. Both sides come from the same config, so a wrong key that passes the preflight passes
+  the smoke too.
+
+Only a real sign-in proves the key is right, so sign in to both sites after every deploy.
+
+**Decide before the first deploy.** [Clerk's CSP guide](https://clerk.com/docs/guides/secure/best-practices/csp-headers)
+(read 2026-11-30) also lists as required: `https://*.protect.clerk.com` (its abuse and fraud checks) in
+`script-src`, `connect-src` (with `:*`) and `frame-src`; Turnstile in `frame-src`; `blob:` in `worker-src`;
+`https://img.clerk.com` in `img-src`; and `'unsafe-inline'` in `style-src`. Neither app's policy allows these.
+
+- On 2026-11-30, in a local production build with a test key, Clerk loaded and the Sign in button was
+  enabled. The browser blocked the Protect script, Clerk's `blob:` workers and Clerk's telemetry (Clerk
+  collects SDK telemetry from development instances only). Nobody signed in during that test.
+- Clerk's pages do not say that blocking these stops sign-in. Its
+  [Protect guide](https://clerk.com/docs/guides/protect/getting-started) says that instances created on or
+  after 2026-10-27 require Device Intelligence checks by default, and that **browser sign-ups are blocked**
+  when a CSP stops those checks from running. New production instances would have that default.
+- Allowing more hosts loosens the policy in both apps and changes the rule in AGENTS.md §1, so it needs
+  the owner's decision. Until then, check the Protect settings of each new instance.

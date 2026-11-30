@@ -4,15 +4,15 @@
  * page, WebSocket upgrade failure) uses it too; there is no second copy.
  */
 
-/** Clerk Frontend API + Turnstile for the hotel app's staging publishable key (pms-core's default). */
-export const DEFAULT_SCRIPT_ORIGINS: readonly string[] = [
-  'https://caring-drake-8317.clerk.accounts.dev',
-  'https://challenges.cloudflare.com',
-];
+/** Cloudflare Turnstile: the one script origin every environment shares. */
+const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
 
 export type SecurityHeaderOptions = {
-  /** Origins allowed in `script-src` and `connect-src` (Clerk Frontend API, Turnstile). */
-  scriptOrigins?: readonly string[];
+  /**
+   * Origins allowed in `script-src` and `connect-src` (Clerk Frontend API, Turnstile). Required, so a
+   * caller cannot forget it: build it with `clerkScriptOrigins(env.CLERK_PUBLISHABLE_KEY)`.
+   */
+  scriptOrigins: readonly string[];
 };
 
 /**
@@ -31,8 +31,18 @@ export function clerkFrontendOrigin(publishableKey: string | undefined): string 
   }
 }
 
-export function buildContentSecurityPolicy(options: SecurityHeaderOptions = {}): string {
-  const origins = (options.scriptOrigins ?? DEFAULT_SCRIPT_ORIGINS).join(' ');
+/**
+ * The script/connect origins for one environment: its own Clerk Frontend API (read from its
+ * publishable key) plus Turnstile. A missing or invalid key yields Turnstile only, so sign-in fails
+ * closed; it never falls back to another environment's Clerk host.
+ */
+export function clerkScriptOrigins(publishableKey: string | undefined): string[] {
+  const clerk = clerkFrontendOrigin(publishableKey);
+  return clerk ? [clerk, TURNSTILE_ORIGIN] : [TURNSTILE_ORIGIN];
+}
+
+export function buildContentSecurityPolicy(options: SecurityHeaderOptions): string {
+  const origins = options.scriptOrigins.join(' ');
   const extra = origins ? ` ${origins}` : '';
   return [
     "default-src 'self'",
@@ -46,7 +56,7 @@ export function buildContentSecurityPolicy(options: SecurityHeaderOptions = {}):
 export function applySecurityHeaders(
   response: Response,
   request: Request,
-  options: SecurityHeaderOptions = {},
+  options: SecurityHeaderOptions,
 ): Response {
   // WebSocket upgrade (101) cannot be reconstructed via Response constructor.
   if (response.status === 101) {

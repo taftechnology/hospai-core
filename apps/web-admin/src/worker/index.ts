@@ -3,18 +3,11 @@
  * Vite build served from static assets, with single-page-application fallback. Every response, API
  * or asset or error, goes through the one shared security-header helper.
  */
-import { applySecurityHeaders, clerkFrontendOrigin } from '@hospai/http-security';
+import { applySecurityHeaders, clerkScriptOrigins } from '@hospai/http-security';
 import { handleApi } from './api.js';
 import type { AdminEnv } from './env.js';
 
 export type { AdminEnv } from './env.js';
-
-const TURNSTILE = 'https://challenges.cloudflare.com';
-
-function scriptOrigins(env: AdminEnv): string[] {
-  const clerk = clerkFrontendOrigin(env.CLERK_PUBLISHABLE_KEY);
-  return clerk ? [clerk, TURNSTILE] : [TURNSTILE];
-}
 
 async function serve(request: Request, env: AdminEnv): Promise<Response> {
   const { pathname } = new URL(request.url);
@@ -33,6 +26,6 @@ export default {
     } catch {
       response = Response.json({ error: 'internal_error' }, { status: 500, headers: { 'cache-control': 'no-store' } });
     }
-    return applySecurityHeaders(response, request, { scriptOrigins: scriptOrigins(env) });
+    return applySecurityHeaders(response, request, { scriptOrigins: clerkScriptOrigins(env.CLERK_PUBLISHABLE_KEY) });
   },
 };

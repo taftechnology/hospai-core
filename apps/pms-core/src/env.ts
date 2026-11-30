@@ -1,7 +1,7 @@
 import type { DomainEventMessage } from '@hospai/contracts';
 import type { OrgDO } from './org-do.js';
 import type { PropertyDO } from './property-do.js';
-import { applySecurityHeaders } from '@hospai/http-security';
+import { secureResponse } from './security-headers.js';
 
 /** RPC payload for `NightAuditWorkflow` — registry-resolved `propertyId` only, never a raw DO id. */
 export type NightAuditWorkflowParams = { propertyId: string };
@@ -159,7 +159,7 @@ export function isDevActorAllowed(env: PmsEnv): boolean {
 export function assertEnvSafeForRequest(env: PmsEnv, request: Request): Response | null {
   const unsafe = env.HOSPAI_UNSAFE_LOCAL === '1';
   if (env.HOSPAI_JURISDICTION_MODE === 'simulate' && !unsafe) {
-    return applySecurityHeaders(
+    return secureResponse(
       Response.json(
         {
           error: 'misconfigured',
@@ -169,10 +169,11 @@ export function assertEnvSafeForRequest(env: PmsEnv, request: Request): Response
         { status: 500 },
       ),
       request,
+      env,
     );
   }
   if (env.HOSPAI_PSP_MODE === 'simulate' && !unsafe) {
-    return applySecurityHeaders(
+    return secureResponse(
       Response.json(
         {
           error: 'misconfigured',
@@ -182,10 +183,11 @@ export function assertEnvSafeForRequest(env: PmsEnv, request: Request): Response
         { status: 500 },
       ),
       request,
+      env,
     );
   }
   if (env.HOSPAI_ALLOW_DEV_ACTOR === '1' && !unsafe) {
-    return applySecurityHeaders(
+    return secureResponse(
       Response.json(
         {
           error: 'misconfigured',
@@ -195,6 +197,7 @@ export function assertEnvSafeForRequest(env: PmsEnv, request: Request): Response
         { status: 500 },
       ),
       request,
+      env,
     );
   }
   return null;

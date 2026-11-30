@@ -100,3 +100,83 @@ describe('security headers (N5)', () => {
     expectSecurityHeaders(denied, { https: false });
   });
 });
+
+describe('CSP takes the Clerk origin from the environment own publishable key', () => {
+  const CUSTOM_ORIGIN = 'https://clerk.hotel.example.test';
+  const TURNSTILE = 'https://challenges.cloudflare.com';
+  const customKey = `pk_live_${btoa('clerk.hotel.example.test$')}`;
+
+  function directive(res: Response, name: string): string[] {
+    const csp = res.headers.get('Content-Security-Policy') ?? '';
+    const found = csp
+      .split(';')
+      .map((d) => d.trim().split(/\s+/))
+      .find((parts) => parts[0] === name);
+    return found ? found.slice(1) : [];
+  }
+
+  function expectOrigins(res: Response, origins: string[]) {
+    for (const name of ['script-src', 'connect-src']) {
+      expect(directive(res, name)).toEqual(["'self'", ...origins]);
+    }
+    expect(res.headers.get('Content-Security-Policy') ?? '').not.toMatch(/caring-drake|clerk\.accounts\.dev/);
+  }
+
+  const withKey = { ...env, CLERK_PUBLISHABLE_KEY: customKey } as typeof env;
+  const withoutKey = { ...env, CLERK_PUBLISHABLE_KEY: undefined } as typeof env;
+
+  beforeEach(async () => {
+    resetPlatformSchemaGate();
+    await ensurePlatformSchema(env.PLATFORM_DB);
+  });
+
+  it('lists this key origin and Turnstile, and no other Clerk host, on every response path', async () => {
+    const want = [CUSTOM_ORIGIN, TURNSTILE];
+    const html = await worker.fetch(new Request('http://localhost/'), withKey);
+    expect(html.status).toBe(200);
+    expectOrigins(html, want);
+
+    const health = await worker.fetch(new Request('http://localhost/health'), withKey);
+    expectOrigins(health, want);
+    expectOrigins(
+      await worker.fetch(new Request('http://localhost/health', { method: 'POST' }), withKey),
+      want,
+    );
+
+    const unmatched = await worker.fetch(new Request('http://localhost/v1/no-such-route'), withKey);
+    expect(unmatched.status).toBe(404);
+    expectOrigins(unmatched, want);
+
+    const denied = await worker.fetch(
+      new Request('http://localhost/v1/properties/prop_x/me'),
+      withKey,
+    );
+    expect(denied.status).toBe(401);
+    expectOrigins(denied, want);
+
+    const noAssets = await worker.fetch(new Request('http://localhost/arrivals'), {
+      ...withKey,
+      ASSETS: undefined,
+    } as unknown as typeof env);
+    expect(noAssets.status).toBe(404);
+    expectOrigins(noAssets, want);
+
+    const misconfigured = await worker.fetch(new Request('http://localhost/health'), {
+      ...withKey,
+      HOSPAI_PSP_MODE: 'simulate',
+      HOSPAI_UNSAFE_LOCAL: undefined,
+    } as unknown as typeof env);
+    expect(misconfigured.status).toBe(500);
+    expectOrigins(misconfigured, want);
+  });
+
+  it('allows only Turnstile when there is no usable key (sign-in fails closed)', async () => {
+    const res = await worker.fetch(new Request('http://localhost/'), withoutKey);
+    expectOrigins(res, [TURNSTILE]);
+    const bad = await worker.fetch(new Request('http://localhost/'), {
+      ...env,
+      CLERK_PUBLISHABLE_KEY: 'pk_test_!!!',
+    } as typeof env);
+    expectOrigins(bad, [TURNSTILE]);
+  });
+});

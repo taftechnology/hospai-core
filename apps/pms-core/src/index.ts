@@ -20,7 +20,7 @@ import {
 } from './event-consumers.js';
 import { handlePendingCommandsBatch } from './pending-commands-consumer.js';
 import { handleV1 } from './v1-handler.js';
-import { applySecurityHeaders } from '@hospai/http-security';
+import { secureResponse } from './security-headers.js';
 import { runOpsHealthSweep } from './ops-health-sweep.js';
 
 export type { PmsEnv } from './env.js';
@@ -63,7 +63,7 @@ function logHttpRequest(
 
 async function handleHealth(request: Request, env: PmsEnv): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return applySecurityHeaders(json({ error: 'method_not_allowed' }, 405), request);
+    return secureResponse(json({ error: 'method_not_allowed' }, 405), request, env);
   }
   let ok = true;
   try {
@@ -72,7 +72,7 @@ async function handleHealth(request: Request, env: PmsEnv): Promise<Response> {
     ok = false;
   }
   const res = Response.json({ ok }, { status: ok ? 200 : 503, headers: { 'cache-control': 'no-store' } });
-  return applySecurityHeaders(res, request);
+  return secureResponse(res, request, env);
 }
 
 export default {
@@ -99,7 +99,7 @@ export default {
         return response;
       } catch (e) {
         if (e instanceof SyntaxError) {
-          const response = applySecurityHeaders(json({ error: 'invalid_json' }, 400), request);
+          const response = secureResponse(json({ error: 'invalid_json' }, 400), request, env);
           logHttpRequest(ctx, request, 400, started);
           return response;
         }
@@ -121,7 +121,7 @@ export default {
           { moduleId: 'pms.core', requestId: crypto.randomUUID() },
           { msg: 'assets.missing', pathname },
         );
-        return applySecurityHeaders(json({ error: 'not_found' }, 404), request);
+        return secureResponse(json({ error: 'not_found' }, 404), request, env);
       }
 
       let assetRes = await env.ASSETS.fetch(request);
@@ -140,13 +140,14 @@ export default {
       if (contentType.includes('text/html')) {
         const headers = new Headers(assetRes.headers);
         headers.set('cache-control', 'no-cache');
-        return applySecurityHeaders(
+        return secureResponse(
           new Response(assetRes.body, {
             status: assetRes.status,
             statusText: assetRes.statusText,
             headers,
           }),
           request,
+          env,
         );
       }
       if (pathname.includes('/assets/') || /\.[a-f0-9]{8,}\./i.test(pathname)) {

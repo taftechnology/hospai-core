@@ -837,7 +837,7 @@ describe('overstay on the tape and in occupancy (desk date rule)', () => {
     expect((await summaryOf(propertyId, actor, dueOn)).occupancy.occupiedRooms).toBe(0);
   });
 
-  it('availability and free rooms still follow the booked dates and the overstay hold', async () => {
+  it('availability follows the booked dates and the overstay holds its room in the free-room list', async () => {
     const actor = 'user_over_avail';
     const { propertyId, A, rooms, addStay, stub } = await seedOverstayHotel(actor);
     await addStay({
@@ -869,5 +869,228 @@ describe('overstay on the tape and in occupancy (desk date rule)', () => {
     });
     expect(after.rooms).toEqual(before.rooms);
     expect(before.rooms.map((r) => r.roomId)).not.toContain(rooms.over);
+  });
+
+  // --- The free-room list and room assignment use the same held end as the Room Plan. ---
+
+  const actorOf = (actor: string) => ({ kind: 'user' as const, userId: actor });
+
+  const freeRoomIds = async (
+    stub: DurableObjectStub<PropertyDO>,
+    from: string,
+    to: string,
+  ): Promise<string[]> =>
+    (await stub.listAvailableRooms({ fromDate: from, toDate: to, roomTypeId: 'rt_king' })).rooms
+      .map((r) => r.roomId)
+      .sort();
+
+  const assignOver = async (
+    propertyId: string,
+    actor: string,
+    reservationId: string,
+    roomId: string,
+  ) =>
+    worker.fetch(
+      new Request(
+        `http://localhost/v1/properties/${encodeURIComponent(propertyId)}/reservations/${encodeURIComponent(reservationId)}/assign-room`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-dev-actor': actor },
+          body: JSON.stringify({ roomId, idempotencyKey: `idem-as-${crypto.randomUUID()}` }),
+        },
+      ),
+      env,
+    );
+
+  const dayRowsOf = async (stub: DurableObjectStub<PropertyDO>) =>
+    runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec(`SELECT * FROM availability_day ORDER BY rowid`).toArray(),
+    );
+
+  /** Between midnight and the audit: business date A - 1, two overstays, one in each room. */
+  async function seedGapOverstays(actor: string) {
+    const hotel = await seedOverstayHotel(actor, undefined);
+    const { A, rooms, addStay, stub } = hotel;
+    await stub.setBusinessDateForTest(addCalendarDays(A, -1));
+    // Booked departure before the business date, and exactly on it.
+    await addStay({
+      id: 'res_over_before',
+      arrival: addCalendarDays(A, -4),
+      departure: addCalendarDays(A, -2),
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    await addStay({
+      id: 'res_over_on_bd',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'checked_in',
+      roomId: rooms.other,
+    });
+    return hotel;
+  }
+
+  it('between midnight and the audit the free-room list holds both overstay rooms, and they are free from the day after the desk date', async () => {
+    const actor = 'user_over_free_gap';
+    const { propertyId, A, stub } = await seedGapOverstays(actor);
+    const all = 2;
+    expect(await freeRoomIds(stub, A, addCalendarDays(A, 1))).toEqual([]);
+    // Occupied rooms plus free rooms are all the rooms (no other stays or blocks).
+    const occupied = (await summaryOf(propertyId, actor, A)).occupancy.occupiedRooms;
+    expect(occupied + (await freeRoomIds(stub, A, addCalendarDays(A, 1))).length).toBe(all);
+    // From the day after the desk date nobody holds them.
+    const next = addCalendarDays(A, 1);
+    expect(await freeRoomIds(stub, next, addCalendarDays(next, 1))).toHaveLength(all);
+    expect((await summaryOf(propertyId, actor, next)).occupancy.occupiedRooms).toBe(0);
+  });
+
+  it('between midnight and the audit a booking arriving on the calendar date cannot take an overstay room; one arriving the day after can', async () => {
+    const actor = 'user_over_assign_gap';
+    const { propertyId, A, rooms, guest, addStay } = await seedGapOverstays(actor);
+    for (const [idx, roomId] of [rooms.over, rooms.other].entries()) {
+      const id = `res_today_${idx}`;
+      await addStay({ id, arrival: A, departure: addCalendarDays(A, 1), status: 'confirmed' });
+      const refused = await assignOver(propertyId, actor, id, roomId);
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toMatchObject({ ok: false, error: 'room_already_assigned' });
+      const read = await (await resolvePropertyFromRegistry(env, propertyId))!.stub.readReservation(id);
+      expect(read.ok && read.reservation.roomId).toBeFalsy();
+    }
+    const stub = (await resolvePropertyFromRegistry(env, propertyId))!.stub as DurableObjectStub<PropertyDO>;
+    for (const [idx, roomId] of [rooms.over, rooms.other].entries()) {
+      const id = `res_tomorrow_${idx}`;
+      await stub.insertReservationForTest({
+        reservationId: id,
+        roomTypeId: 'rt_king',
+        guestRef: guest.guestRef,
+        piiKeyId: guest.piiKeyId,
+        arrivalDate: addCalendarDays(A, 1),
+        departureDate: addCalendarDays(A, 2),
+        status: 'confirmed',
+      });
+      const ok = await assignOver(propertyId, actor, id, roomId);
+      expect(ok.status, await ok.clone().text()).toBe(200);
+    }
+  });
+
+  it('a guest due out on the desk date keeps the booked departure: the room is listed and can be pre-assigned for tonight', async () => {
+    const actor = 'user_over_due_desk';
+    const { propertyId, A, rooms, addStay, stub } = await seedOverstayHotel(actor);
+    await stub.setBusinessDateForTest(addCalendarDays(A, -1));
+    // Desk date is A (the calendar date); the guest is due out on A and has not left.
+    await addStay({
+      id: 'res_due',
+      arrival: addCalendarDays(A, -2),
+      departure: A,
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    expect(await freeRoomIds(stub, A, addCalendarDays(A, 1))).toContain(rooms.over);
+    await addStay({ id: 'res_tonight', arrival: A, departure: addCalendarDays(A, 1), status: 'confirmed' });
+    const ok = await assignOver(propertyId, actor, 'res_tonight', rooms.over);
+    expect(ok.status, await ok.clone().text()).toBe(200);
+  });
+
+  it('when the business date is ahead of the calendar date the room is held through the business date and free the day after', async () => {
+    const actor = 'user_over_free_ahead';
+    const { A, rooms, addStay, stub } = await seedOverstayHotel(actor);
+    const ahead = addCalendarDays(A, 1);
+    await stub.setBusinessDateForTest(ahead);
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    expect(await freeRoomIds(stub, ahead, addCalendarDays(ahead, 1))).toEqual([rooms.other]);
+    const after = addCalendarDays(ahead, 1);
+    expect(await freeRoomIds(stub, after, addCalendarDays(after, 1))).toContain(rooms.over);
+  });
+
+  it('with no business date the calendar date is the desk date for the free-room list', async () => {
+    const actor = 'user_over_free_unset';
+    const { A, rooms, addStay, stub } = await seedOverstayHotel(actor);
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(`DELETE FROM property_config WHERE key = '__meta.business_date'`);
+    });
+    expect(await freeRoomIds(stub, A, addCalendarDays(A, 1))).toEqual([rooms.other]);
+    const next = addCalendarDays(A, 1);
+    expect(await freeRoomIds(stub, next, addCalendarDays(next, 1))).toContain(rooms.over);
+  });
+
+  it('auto-assign at check-in skips an overstay room between midnight and the audit', async () => {
+    const actor = 'user_over_auto';
+    const { A, rooms, guest, addStay, stub } = await seedOverstayHotel(actor);
+    await stub.setBusinessDateForTest(addCalendarDays(A, -1));
+    // First room by code: the guest was due out on the business date and has not left.
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    const create = {
+      reservationId: 'res_arriving',
+      roomTypeId: 'rt_king',
+      guestRef: guest.guestRef,
+      arrivalDate: A,
+      departureDate: addCalendarDays(A, 1),
+    };
+    expect(
+      await stub.tryCreateReservation(actorOf(actor), create, await idemFor('c-arriving', create)),
+    ).toMatchObject({ ok: true });
+    const result = await stub.tryCheckIn(
+      actorOf(actor),
+      { reservationId: 'res_arriving' },
+      await idemFor('ci-arriving', { reservationId: 'res_arriving' }),
+    );
+    expect(result).toMatchObject({ ok: true });
+    const read = await stub.readReservation('res_arriving');
+    expect(read.ok && read.reservation.roomId).toBe(rooms.other);
+  });
+
+  it('a confirmed or pending stay past its booked departure does not hold its room beyond it', async () => {
+    const actor = 'user_over_not_held';
+    const { propertyId, A, rooms, addStay, stub } = await seedOverstayHotel(actor);
+    await stub.setBusinessDateForTest(addCalendarDays(A, -1));
+    await addStay({
+      id: 'res_conf_past',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'confirmed',
+      roomId: rooms.over,
+    });
+    await addStay({
+      id: 'res_pend_past',
+      arrival: addCalendarDays(A, -3),
+      departure: addCalendarDays(A, -1),
+      status: 'pending',
+      roomId: rooms.other,
+    });
+    expect(await freeRoomIds(stub, A, addCalendarDays(A, 1))).toEqual([rooms.over, rooms.other].sort());
+    await addStay({ id: 'res_new', arrival: A, departure: addCalendarDays(A, 1), status: 'confirmed' });
+    const ok = await assignOver(propertyId, actor, 'res_new', rooms.over);
+    expect(ok.status, await ok.clone().text()).toBe(200);
+  });
+
+  it('rooms for sale (availability_day) are unchanged by the free-room read and by a refused assignment', async () => {
+    const actor = 'user_over_rows';
+    const { propertyId, A, rooms, addStay, stub } = await seedGapOverstays(actor);
+    await addStay({ id: 'res_today', arrival: A, departure: addCalendarDays(A, 1), status: 'confirmed' });
+    const rowsBefore = await dayRowsOf(stub);
+    await freeRoomIds(stub, A, addCalendarDays(A, 1));
+    expect(await dayRowsOf(stub)).toEqual(rowsBefore);
+    const refused = await assignOver(propertyId, actor, 'res_today', rooms.over);
+    expect(refused.status).toBe(422);
+    expect(await dayRowsOf(stub)).toEqual(rowsBefore);
   });
 });

@@ -166,7 +166,7 @@ SELECT reservation_id FROM reservation
  LIMIT 1
 ```
 
-   *(Amended 2026-12-01: `departure_date > ?` is now `(CASE WHEN status = 'checked_in' AND departure_date < :deskDate THEN :deskEnd ELSE departure_date END) > ?`, where `deskEnd` is the day after the desk date. The binds come from `deskDateBindsSync()`, read only when nights are being added. It is not `overstayHoldSync` (business date + 1): the guest is also in the room between midnight and the night audit. The same fragment, `DISPLAY_STAY_END_SQL`, drives the Room Plan.)*
+   *(Amended 2026-12-01: `departure_date > ?` is now `(CASE WHEN status = 'checked_in' AND departure_date < :deskDate THEN :deskEnd ELSE departure_date END) > ?`, where `deskEnd` is the day after the desk date. The binds come from `deskDateBindsSync()`, read only when nights are being added. The same fragment, `HELD_STAY_END_SQL` (in `overstay.ts`), drives the Room Plan, the free-room list and room assignment. It replaced the older `overstayHoldSync` (business date + 1), which was removed the same day.)*
 
    Tighten to the added span, not the whole new range: a shrink never fails this gate; an extend fails only if the **new** nights overlap an assigned stay. Hit → `OOO_ROOM_ASSIGNED` (payload may include `reservationId` in the RPC error string; HTTP body `{ error, reservationId? }`).
 7. **`blocked` delta on `nightsToAdd`, split by the open horizon.** Let `horizonEnd` be the last `stay_date` `reconcileHorizon` guarantees for this type (`businessDate + (HORIZON_DAYS - 1)`). For each date in `nightsToAdd`:

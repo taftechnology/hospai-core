@@ -641,4 +641,106 @@ describe('in-house room move', () => {
     const still = await stub.readReservation('res_new');
     expect(still.ok && still.reservation.status).toBe('confirmed');
   });
+
+  describe('move window between midnight and the night audit', () => {
+    /** Calendar date is `arrival`; the business date is a day behind it (the audit has not run). */
+    async function gapHotel() {
+      const hotel = await provisionHotel();
+      const A = hotel.arrival;
+      const guests = await Promise.all(
+        ['b', 'c', 'd'].map((k) =>
+          createGuest(hotel.org, hotel.propertyId, `guest_${hotel.propertyId}_${k}`, `Guest ${k}`),
+        ),
+      );
+      for (const [id, code] of [
+        ['rm_stay', '101'],
+        ['rm_booked', '102'],
+        ['rm_ooo', '103'],
+        ['rm_free', '104'],
+      ] as const) {
+        await postRoom(hotel.propertyId, id, code);
+      }
+      await hotel.stub.setBusinessDateForTest(addCalendarDays(A, -1));
+      const insert = (
+        reservationId: string,
+        guestRef: string,
+        arrivalDate: string,
+        departureDate: string,
+        status: string,
+        roomId?: string,
+      ) =>
+        hotel.stub.insertReservationForTest({
+          reservationId,
+          roomTypeId: 'rt_king',
+          guestRef,
+          piiKeyId: 'pk_unused',
+          arrivalDate,
+          departureDate,
+          status,
+          ...(roomId ? { roomId } : {}),
+        });
+      return { ...hotel, A, guests, insert };
+    }
+
+    async function guestRefs(hotel: Awaited<ReturnType<typeof gapHotel>>) {
+      const rows = hotel.guests;
+      return { b: rows[0]!, c: rows[1]!, d: rows[2]! };
+    }
+
+    it('an overstaying guest cannot move onto a room booked from the calendar date or blocked from it, but can move to a free room', async () => {
+      const hotel = await gapHotel();
+      const { A, stub, insert } = hotel;
+      const g = await guestRefs(hotel);
+      // Booked departure was the business date; the guest has not left.
+      await insert('res_over', hotel.guestRef, addCalendarDays(A, -3), addCalendarDays(A, -1), 'checked_in', 'rm_stay');
+      await insert('res_today', g.b.guestRef, A, addCalendarDays(A, 1), 'confirmed', 'rm_booked');
+      expect(
+        await stub.trySetOooRange(
+          TEST_OWNER_ACTOR,
+          { roomId: 'rm_ooo', startDate: A, endDate: addCalendarDays(A, 2) },
+          await idemFor('ooo-gap', { roomId: 'rm_ooo', startDate: A, endDate: addCalendarDays(A, 2) }),
+        ),
+      ).toMatchObject({ ok: true });
+
+      const booked = await postAssign(hotel.propertyId, 'res_over', 'rm_booked', 'idem-gap-booked', 'Leak');
+      expect(booked.status).toBe(422);
+      expect(await booked.json()).toMatchObject({ ok: false, error: 'room_already_assigned' });
+      const blocked = await postAssign(hotel.propertyId, 'res_over', 'rm_ooo', 'idem-gap-ooo', 'Leak');
+      expect(blocked.status).toBe(422);
+      expect(await blocked.json()).toMatchObject({ ok: false, error: 'room_out_of_order' });
+      const stillThere = await stub.readReservation('res_over');
+      expect(stillThere.ok && stillThere.reservation.roomId).toBe('rm_stay');
+
+      const free = await postAssign(hotel.propertyId, 'res_over', 'rm_free', 'idem-gap-free', 'Leak');
+      expect(free.status, await free.clone().text()).toBe(200);
+    });
+
+    it('a guest still inside the booked stay keeps the old move window', async () => {
+      const hotel = await gapHotel();
+      const { A, stub, insert } = hotel;
+      const g = await guestRefs(hotel);
+      await insert('res_stay', hotel.guestRef, addCalendarDays(A, -2), addCalendarDays(A, 2), 'checked_in', 'rm_stay');
+      // Arrives on the departure date: outside [from, departure), so the move is allowed.
+      await insert('res_after', g.b.guestRef, addCalendarDays(A, 2), addCalendarDays(A, 3), 'confirmed', 'rm_booked');
+      // Arrives the day before departure: inside the window, so it is refused.
+      await insert('res_inside', g.c.guestRef, addCalendarDays(A, 1), addCalendarDays(A, 2), 'confirmed', 'rm_free');
+      const inside = await postAssign(hotel.propertyId, 'res_stay', 'rm_free', 'idem-win-inside', 'Leak');
+      expect(inside.status).toBe(422);
+      expect(await inside.json()).toMatchObject({ ok: false, error: 'room_already_assigned' });
+      const after = await postAssign(hotel.propertyId, 'res_stay', 'rm_booked', 'idem-win-after', 'Leak');
+      expect(after.status, await after.clone().text()).toBe(200);
+      expect((await stub.readReservation('res_stay')).ok).toBe(true);
+    });
+
+    it('a guest due out on the desk date can move onto a room booked from the day after', async () => {
+      const hotel = await gapHotel();
+      const { A, insert } = hotel;
+      const g = await guestRefs(hotel);
+      // Desk date is A (the calendar date); the guest is due out on A and has not left.
+      await insert('res_due', hotel.guestRef, addCalendarDays(A, -2), A, 'checked_in', 'rm_stay');
+      await insert('res_next', g.b.guestRef, addCalendarDays(A, 1), addCalendarDays(A, 2), 'confirmed', 'rm_booked');
+      const moved = await postAssign(hotel.propertyId, 'res_due', 'rm_booked', 'idem-due-move', 'Leak');
+      expect(moved.status, await moved.clone().text()).toBe(200);
+    });
+  });
 });

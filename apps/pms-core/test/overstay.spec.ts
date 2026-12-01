@@ -3,13 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   STAY_IN_WINDOW_SQL,
   deskDateOf,
-  displayStayEnd,
+  heldStayEnd,
   isStayShownInWindow,
   stayInWindowBinds,
-} from '../src/overstay-display.js';
+} from '../src/overstay.js';
 import { provisionedPropertyStub } from './guest-helpers.js';
 
-describe('overstay display rule', () => {
+describe('overstay rule', () => {
   it('desk date is the later of the business date and the calendar date; unset is the calendar date', () => {
     expect(deskDateOf('2031-03-10', '2031-03-11')).toBe('2031-03-11');
     expect(deskDateOf('2031-03-12', '2031-03-11')).toBe('2031-03-12');
@@ -18,13 +18,13 @@ describe('overstay display rule', () => {
   });
 
   it('only a checked-in stay past its departure is extended, to the day after the desk date', () => {
-    expect(displayStayEnd('checked_in', '2031-03-09', '2031-03-11')).toBe('2031-03-12');
-    expect(displayStayEnd('checked_in', '2031-03-11', '2031-03-11')).toBe('2031-03-11');
-    expect(displayStayEnd('checked_in', '2031-03-13', '2031-03-11')).toBe('2031-03-13');
-    expect(displayStayEnd('confirmed', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
-    expect(displayStayEnd('pending', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
-    expect(displayStayEnd('checked_out', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
-    expect(displayStayEnd('checked_in', '2031-02-27', '2031-02-28')).toBe('2031-03-01');
+    expect(heldStayEnd('checked_in', '2031-03-09', '2031-03-11')).toBe('2031-03-12');
+    expect(heldStayEnd('checked_in', '2031-03-11', '2031-03-11')).toBe('2031-03-11');
+    expect(heldStayEnd('checked_in', '2031-03-13', '2031-03-11')).toBe('2031-03-13');
+    expect(heldStayEnd('confirmed', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
+    expect(heldStayEnd('pending', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
+    expect(heldStayEnd('checked_out', '2031-03-09', '2031-03-11')).toBe('2031-03-09');
+    expect(heldStayEnd('checked_in', '2031-02-27', '2031-02-28')).toBe('2031-03-01');
   });
 });
 
@@ -71,7 +71,7 @@ describe('stay in window rule', () => {
   it('the SQL fragment and the function agree on every case', async () => {
     const { stub } = await provisionedPropertyStub(`overstay-sql-${crypto.randomUUID()}`, 'UTC', 'USD');
     for (const [i, c] of CASES.entries()) {
-      const deskEnd = displayStayEnd('checked_in', '2000-01-01', c.desk);
+      const deskEnd = heldStayEnd('checked_in', '2000-01-01', c.desk);
       const rows = await runInDurableObject(stub, (_i, state) =>
         state.storage.sql
           .exec(

@@ -1,11 +1,12 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
-  DISPLAY_STAY_END_SQL,
+  HELD_STAY_END_SQL,
   STAY_IN_WINDOW_SQL,
   deskDateOf,
+  heldStayEnd,
   isStayShownInWindow,
   stayInWindowBinds,
-} from './overstay-display.js';
+} from './overstay.js';
 import { realPitrPort, RESTORE_ABORT_DELAY_MS, type PitrPort } from './pitr-port.js';
 import {
   type DomainEventMessage,
@@ -4931,6 +4932,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
 
     let extendedCount = 0;
     let skippedCount = 0;
+    const desk = this.deskDateBindsSync();
 
     for (const reservation of candidates) {
       const newDeparture = enumerateFromDate(reservation.departure_date, 2)[1]!;
@@ -4941,12 +4943,17 @@ export class PropertyDO extends DurableObject<PmsEnv> {
 
       if (reservation.room_id) {
         try {
-          this.assertRoomAssignableSync(reservation.room_id, {
-            reservationId: reservation.reservation_id,
-            allocatedRoomTypeId: allocatedId,
-            arrivalDate: reservation.arrival_date,
-            departureDate: newDeparture,
-          });
+          this.assertRoomAssignableSync(
+            reservation.room_id,
+            {
+              reservationId: reservation.reservation_id,
+              allocatedRoomTypeId: allocatedId,
+              arrivalDate: reservation.arrival_date,
+              departureDate: newDeparture,
+            },
+            undefined,
+            desk,
+          );
         } catch {
           skippedCount++;
           continue;
@@ -9315,9 +9322,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
             const added = [...nightsToAdd].sort();
             const addStart = added[0]!;
             const addEnd = enumerateFromDate(added[added.length - 1]!, 2)[1]!;
-            // An overstay counts through the desk date (the stay the Room Plan draws), so a block
-            // can never overlap it. `overstayHoldSync` is not used: the guest is also in the room
-            // between midnight and the night audit.
+            // An overstay holds its room through the desk date, so a block cannot overlap it.
             const desk = this.deskDateBindsSync();
             const assigned = this.ctx.storage.sql
               .exec(
@@ -9325,7 +9330,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
                   WHERE room_id = ?
                     AND status IN ('pending', 'confirmed', 'checked_in')
                     AND arrival_date < ?
-                    AND ${DISPLAY_STAY_END_SQL} > ?
+                    AND ${HELD_STAY_END_SQL} > ?
                   LIMIT 1`,
                 input.roomId,
                 addEnd,
@@ -9684,19 +9689,6 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     }
   }
 
-  /**
-   * An overstaying guest (in house, booked departure before the business date) still holds the
-   * room, at least until the day after the business date. Overlap checks end such a stay there
-   * instead of at its past departure. A guest due out today keeps their booked departure, so the
-   * room can still be pre-assigned for tonight. Null when the business date is unset.
-   */
-  private overstayHoldSync(): { businessDate: string; heldThrough: string } | null {
-    const businessDate = this.readBusinessDateSync();
-    return businessDate
-      ? { businessDate, heldThrough: enumerateFromDate(businessDate, 2)[1]! }
-      : null;
-  }
-
   /** Another in-house guest is in this room right now, whatever their booked dates say. */
   private assertRoomVacantNowSync(roomId: string, reservationId: string): void {
     const occupied = this.ctx.storage.sql
@@ -9748,6 +9740,9 @@ export class PropertyDO extends DurableObject<PmsEnv> {
    * Fingerprint is `{ reservationId, roomId }` plus `reason` only when the caller sent it.
    * FAIL_CLOSED — no provisional parameter. Overlap uses half-open [from, to).
    * Pending and confirmed use the whole stay. A checked-in move passes the remaining window.
+   * An overstaying guest in the room holds it through the desk date (`heldStayEnd`); a guest due
+   * out on the desk date keeps the booked departure, so the room can be pre-assigned for tonight.
+   * Callers that loop pass `desk` once so every room is judged on one date.
    */
   private assertRoomAssignableSync(
     roomId: string,
@@ -9758,6 +9753,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       departureDate: string;
     },
     window?: { from: string; to: string },
+    desk: { deskDate: string; deskEnd: string } = this.deskDateBindsSync(),
   ): { room_type_id: string; status: string } {
     const from = window?.from ?? reservation.arrivalDate;
     const to = window?.to ?? reservation.departureDate;
@@ -9768,7 +9764,6 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     if (!room || room.archived_at != null) throw new RoomNotFoundError();
     if (room.status === 'out_of_order') throw new RoomOutOfOrderError();
     if (room.room_type_id !== reservation.allocatedRoomTypeId) throw new RoomTypeMismatchError();
-    const hold = this.overstayHoldSync();
     const conflict = this.ctx.storage.sql
       .exec(
         `SELECT reservation_id FROM reservation
@@ -9776,15 +9771,13 @@ export class PropertyDO extends DurableObject<PmsEnv> {
            AND reservation_id != ?
            AND status IN ('pending', 'confirmed', 'checked_in')
            AND arrival_date < ?
-           AND (CASE WHEN status = 'checked_in' AND ? IS NOT NULL AND departure_date < ?
-                     THEN ? ELSE departure_date END) > ?
+           AND ${HELD_STAY_END_SQL} > ?
          LIMIT 1`,
         roomId,
         reservation.reservationId,
         to,
-        hold?.businessDate ?? null,
-        hold?.businessDate ?? null,
-        hold?.heldThrough ?? null,
+        desk.deskDate,
+        desk.deskEnd,
         from,
       )
       .toArray();
@@ -9803,6 +9796,22 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       .toArray();
     if (oooHit.length > 0) throw new RoomOutOfOrderError();
     return room;
+  }
+
+  /**
+   * The nights an in-house guest needs in the new room: from the later of arrival and business
+   * date, to the held end (an overstay keeps its room through the desk date), or one night when
+   * that is not after the start.
+   */
+  private inHouseMoveWindowSync(
+    arrivalDate: string,
+    departureDate: string,
+    businessDate: string,
+    desk: { deskDate: string },
+  ): { from: string; to: string } {
+    const from = arrivalDate > businessDate ? arrivalDate : businessDate;
+    const end = heldStayEnd('checked_in', departureDate, desk.deskDate);
+    return { from, to: end > from ? end : enumerateFromDate(from, 2)[1]! };
   }
 
   async tryAssignRoom(
@@ -9869,6 +9878,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
           }
 
           const isMove = reservation.status === 'checked_in';
+          const desk = this.deskDateBindsSync();
           let moveReason = '';
           let moveWindow: { from: string; to: string } | undefined;
           if (isMove) {
@@ -9879,13 +9889,12 @@ export class PropertyDO extends DurableObject<PmsEnv> {
             }
             const businessDate = this.readBusinessDateSync();
             if (!businessDate) throw new Error(BUSINESS_DATE_UNSET);
-            const from =
-              reservation.arrival_date > businessDate ? reservation.arrival_date : businessDate;
-            const to =
-              reservation.departure_date > from
-                ? reservation.departure_date
-                : enumerateFromDate(from, 2)[1]!;
-            moveWindow = { from, to };
+            moveWindow = this.inHouseMoveWindowSync(
+              reservation.arrival_date,
+              reservation.departure_date,
+              businessDate,
+              desk,
+            );
           }
 
           const allocatedRoomTypeId =
@@ -9899,6 +9908,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
               departureDate: reservation.departure_date,
             },
             moveWindow,
+            desk,
           );
 
           if (isMove) {
@@ -12735,14 +12745,20 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     const requireInspection =
       this.readConfigValueSync('pms.housekeeping.require_inspection') === true;
 
+    const desk = this.deskDateBindsSync();
     for (const candidate of candidates) {
       try {
-        this.assertRoomAssignableSync(candidate.room_id, {
-          reservationId: reservation.reservation_id,
-          allocatedRoomTypeId,
-          arrivalDate: reservation.arrival_date,
-          departureDate: reservation.departure_date,
-        });
+        this.assertRoomAssignableSync(
+          candidate.room_id,
+          {
+            reservationId: reservation.reservation_id,
+            allocatedRoomTypeId,
+            arrivalDate: reservation.arrival_date,
+            departureDate: reservation.departure_date,
+          },
+          undefined,
+          desk,
+        );
       } catch {
         continue;
       }
@@ -13993,9 +14009,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
           let nextRoomId = reservation.room_id;
           if (typeChanging) {
             const moveRoomId = input.roomId!;
-            const moveFrom =
-              reservation.arrival_date > businessDate ? reservation.arrival_date : businessDate;
-            const moveTo = nextDeparture > moveFrom ? nextDeparture : enumerateFromDate(moveFrom, 2)[1]!;
+            const desk = this.deskDateBindsSync();
             const room = this.assertRoomAssignableSync(
               moveRoomId,
               {
@@ -14004,7 +14018,13 @@ export class PropertyDO extends DurableObject<PmsEnv> {
                 arrivalDate: reservation.arrival_date,
                 departureDate: nextDeparture,
               },
-              { from: moveFrom, to: moveTo },
+              this.inHouseMoveWindowSync(
+                reservation.arrival_date,
+                nextDeparture,
+                businessDate,
+                desk,
+              ),
+              desk,
             );
             this.assertRoomVacantNowSync(moveRoomId, input.reservationId);
             const requireInspection =
@@ -15751,7 +15771,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
   }> {
     this.assertRpcAvailable();
     const typeId = q.roomTypeId ?? null;
-    const hold = this.overstayHoldSync();
+    const desk = this.deskDateBindsSync();
     const rows = this.ctx.storage.sql
       .exec(
         `SELECT room_id, room_type_id, code, status, floor
@@ -15764,8 +15784,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
              WHERE room_id IS NOT NULL
                AND status IN ('pending', 'confirmed', 'checked_in')
                AND arrival_date < ?
-               AND (CASE WHEN status = 'checked_in' AND ? IS NOT NULL AND departure_date < ?
-                         THEN ? ELSE departure_date END) > ?
+               AND ${HELD_STAY_END_SQL} > ?
            )
            AND room_id NOT IN (
              SELECT room_id FROM room_ooo
@@ -15775,9 +15794,8 @@ export class PropertyDO extends DurableObject<PmsEnv> {
         typeId,
         typeId,
         q.toDate,
-        hold?.businessDate ?? null,
-        hold?.businessDate ?? null,
-        hold?.heldThrough ?? null,
+        desk.deskDate,
+        desk.deskEnd,
         q.fromDate,
         q.toDate,
         q.fromDate,
@@ -15843,7 +15861,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       `SELECT COUNT(DISTINCT room_id) AS n FROM reservation
        WHERE status IN ('pending', 'confirmed', 'checked_in')
          AND arrival_date <= ?
-         AND ${DISPLAY_STAY_END_SQL} > ?
+         AND ${HELD_STAY_END_SQL} > ?
          AND room_id IS NOT NULL`,
       date,
       desk.deskDate,
@@ -31612,15 +31630,16 @@ export class PropertyDO extends DurableObject<PmsEnv> {
   }
 
   /**
-   * The desk date for display reads: the later of the business date and the property's calendar
-   * date. Unlike `overstayHoldSync` (assignment and free rooms: business date + 1), it follows the
-   * calendar date, which is what the SPA asks for between midnight and the night audit.
+   * The desk date: the later of the business date and the property's calendar date. Between
+   * midnight and the night audit it is the calendar date, which is what the SPA asks for. An
+   * overstay holds its room through it (see `overstay.ts`). Posting and the night audit's own
+   * dates do not use it.
    */
   private deskDateSync(): string {
     return deskDateOf(this.readBusinessDateSync(), this.propertyCalendarDateSync(Date.now()));
   }
 
-  /** Desk date and the day after it: the binds for `DISPLAY_STAY_END_SQL`. */
+  /** Desk date and the day after it: the binds for `HELD_STAY_END_SQL`. */
   private deskDateBindsSync(): { deskDate: string; deskEnd: string } {
     const deskDate = this.deskDateSync();
     return { deskDate, deskEnd: enumerateFromDate(deskDate, 2)[1]! };

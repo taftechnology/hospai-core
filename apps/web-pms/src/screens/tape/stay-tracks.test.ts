@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assignLanes, stayTracks } from './stay-tracks.js';
+import { assignLanes, stayDrawnEnd, stayTracks } from './stay-tracks.js';
 
 const window = ['2026-08-10', '2026-08-11', '2026-08-12', '2026-08-13', '2026-08-14'];
 
@@ -66,5 +66,32 @@ describe('assignLanes', () => {
     const lanes = assignLanes([a, b]);
     expect(lanes.length).toBe(1);
     expect(lanes[0]?.length).toBe(2);
+  });
+});
+
+describe('stayDrawnEnd', () => {
+  it('an overstay is drawn through today, to the day after it', () => {
+    expect(stayDrawnEnd('checked_in', '2026-08-12', '2026-08-14')).toBe('2026-08-15');
+    expect(stayDrawnEnd('checked_in', '2026-08-31', '2026-08-31')).toBe('2026-08-31');
+    expect(stayDrawnEnd('checked_in', '2026-08-30', '2026-08-31')).toBe('2026-09-01');
+  });
+
+  it('every other stay keeps its booked departure; unknown today is booked', () => {
+    expect(stayDrawnEnd('checked_in', '2026-08-14', '2026-08-14')).toBe('2026-08-14');
+    expect(stayDrawnEnd('checked_in', '2026-08-16', '2026-08-14')).toBe('2026-08-16');
+    expect(stayDrawnEnd('confirmed', '2026-08-12', '2026-08-14')).toBe('2026-08-12');
+    expect(stayDrawnEnd('pending', '2026-08-12', '2026-08-14')).toBe('2026-08-12');
+    expect(stayDrawnEnd('checked_in', '2026-08-12', null)).toBe('2026-08-12');
+  });
+
+  it('draws an overstay whose booked stay ended before the window', () => {
+    const win = ['2026-08-13', '2026-08-14', '2026-08-15'];
+    expect(stayTracks('2026-08-10', '2026-08-12', win)).toBeNull();
+    expect(stayTracks('2026-08-10', stayDrawnEnd('checked_in', '2026-08-12', '2026-08-14'), win)).toEqual({
+      colStart: 2,
+      colEnd: 7,
+      cutStart: true,
+      cutEnd: false,
+    });
   });
 });

@@ -103,6 +103,7 @@ async function provisionHotel(actor: string) {
     A: fromDate,
     stub: resolved!.stub as DurableObjectStub<PropertyDO>,
     guestRef: guest.guestRef,
+    piiKeyId: guest.piiKeyId,
   };
 }
 
@@ -474,5 +475,76 @@ describe('front-desk hibernating stream HTTP [119]', () => {
     const overflow = await upgradeStream(propertyId, headers);
     expect(overflow.status).toBe(503);
     expect(await overflow.json()).toMatchObject({ error: 'front_office_stream_capacity' });
+  });
+
+  it('a delta for an overstaying stay reaches a window on the desk date, not one after it', async () => {
+    const actor = 'user_stream_overstay';
+    const { propertyId, A, stub, guestRef, piiKeyId } = await provisionHotel(actor);
+    const roomId = `rm_over_${crypto.randomUUID()}`;
+    const roomRes = await worker.fetch(
+      new Request(`http://localhost/v1/properties/${encodeURIComponent(propertyId)}/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-dev-actor': actor },
+        body: JSON.stringify({
+          roomId,
+          roomTypeId: 'rt_king',
+          code: '301',
+          idempotencyKey: `idem-rm-${crypto.randomUUID()}`,
+        }),
+      }),
+      env,
+    );
+    expect(roomRes.status).toBe(201);
+    await stub.setBusinessDateForTest(A);
+    const overstayId = `res_over_${crypto.randomUUID()}`;
+    await stub.insertReservationForTest({
+      reservationId: overstayId,
+      roomTypeId: 'rt_king',
+      guestRef,
+      piiKeyId,
+      arrivalDate: addCalendarDays(A, -3),
+      departureDate: addCalendarDays(A, -1),
+      status: 'checked_in',
+      roomId,
+    });
+
+    const open = async (from: string, to: string) => {
+      const res = await upgradeStream(propertyId, { 'x-dev-actor': actor });
+      expect(res.status).toBe(101);
+      const ws = res.webSocket!;
+      ws.accept();
+      ws.send(JSON.stringify({ type: 'subscribe', fromDate: from, toDate: to }));
+      expect((await waitJson(ws)).type).toBe('snapshot');
+      return ws;
+    };
+    const onDeskDate = await open(A, addCalendarDays(A, 1));
+    const afterDeskDate = await open(addCalendarDays(A, 1), addCalendarDays(A, 2));
+    const received: Record<string, unknown>[] = [];
+    const lateReceived: Record<string, unknown>[] = [];
+    onDeskDate.addEventListener('message', (ev: MessageEvent) =>
+      received.push(JSON.parse(String(ev.data)) as Record<string, unknown>),
+    );
+    afterDeskDate.addEventListener('message', (ev: MessageEvent) =>
+      lateReceived.push(JSON.parse(String(ev.data)) as Record<string, unknown>),
+    );
+
+    const changed = await worker.fetch(
+      new Request(
+        `http://localhost/v1/properties/${encodeURIComponent(propertyId)}/reservations/${encodeURIComponent(overstayId)}/front-office`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-dev-actor': actor },
+          body: JSON.stringify({ vipFlag: true, idempotencyKey: `idem-vip-${crypto.randomUUID()}` }),
+        },
+      ),
+      env,
+    );
+    expect(changed.status, await changed.clone().text()).toBe(200);
+    await new Promise((r) => setTimeout(r, 100));
+    const deltas = received.filter((m) => m.type === 'delta') as DeltaMsg[];
+    expect(deltas.some((d) => d.blocks?.some((b) => b.reservationId === overstayId))).toBe(true);
+    expect(lateReceived.filter((m) => m.type === 'delta')).toEqual([]);
+    onDeskDate.close(1000, 'done');
+    afterDeskDate.close(1000, 'done');
   });
 });

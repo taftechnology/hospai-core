@@ -103,7 +103,7 @@ Implementation that violates these is out of spec.
 11. **Route audit append-only.** New routes start at index **115**. `[114] = get_domain_config` does not move. `findRoute` is method + first-match — do **not** nest new GETs under `/reservations/:id` or `/rooms/:id`.
 12. **New catalog commands** (none expected) would carry lane + degraded + idempotent + events + permission, and `entitlement: 'pms.core'` when `FAIL_CLOSED` with events. Reads omit `commandId`.
 13. **Guest names never live in PropertyDO or on the socket.** Snapshot / delta / directory items carry `guestRef`. SPA composes via `POST …/guests/batch`. Same two-call rule as the lists. Erasure remains crypto-shredding in OrgDO.
-14. **Occupying a physical room is the assign overlap predicate.** Tape blocks and available-rooms use `status IN ('pending','confirmed','checked_in')` and half-open `[arrival, departure)`. Inquiry without a room is directory-only. `cancelled` / `no_show` / `checked_out` do not occupy.
+14. **Occupying a physical room is the assign overlap predicate.** Tape blocks and available-rooms use `status IN ('pending','confirmed','checked_in')` and half-open `[arrival, departure)`. Inquiry without a room is directory-only. `cancelled` / `no_show` / `checked_out` do not occupy. *(Amended 2026-11-30: the tape, `occupiedRooms` and the live-update window filter end an overstaying stay (`checked_in` after its booked departure) at the day after the desk date instead of its booked departure; see §4.2 item 2. Available rooms and assignment also hold an overstay's room, by a different rule: see roadmap R1.19.)*
 15. **OOO is a range, not a cleanliness value.** Tape draws `room_ooo` spans. `room.status` is the row’s HK chip (`clean` / `dirty` / `inspected` / `out_of_order`). DND is `reservation.dnd_flag`, never `room.status`.
 16. **Hibernating WebSockets, not polling, not short-TTL KV.** Idle sockets must not keep the isolate awake (`setInterval` / outbound WS are forbidden on this path). `ctx.acceptWebSocket` — never `ws.accept()`.
 17. **Constructor stays a cheap migrate.** Do not scan sockets, assemble a tape, or touch OrgDO in the constructor. `migrateSql` is the version check §7.7 requires.
@@ -159,7 +159,7 @@ Empty property (zero rooms) → **200** with empty `rooms` / `blocks` / `ooo` (n
 `assertRpcAvailable`. Sync SQL. No OrgDO. No lane beyond the existing read pattern (`listArrivals` / `listRooms`).
 
 1. **Rooms** — same columns as `listRooms`, filtered by optional type, `ORDER BY code`. Include `status` (HK). Do not omit OOO rooms; they are rows with OOO overlays.
-2. **Blocks** — reservations with `status IN ('pending','confirmed','checked_in')` overlapping the inclusive date window: `arrival_date <= toDate AND departure_date > fromDate` (a stay occupies nights `[arrival, departure)`). Include `roomId` null (unassigned lane). Map via `mapFrontDeskListRow`.
+2. **Blocks** — reservations with `status IN ('pending','confirmed','checked_in')` overlapping the inclusive date window: `arrival_date <= toDate AND departure_date > fromDate` (a stay occupies nights `[arrival, departure)`). Include `roomId` null (unassigned lane). Map via `mapFrontDeskListRow`. *(Amended 2026-11-30: for display, a `checked_in` stay whose `departure_date` is before the desk date ends at the day after the desk date (exclusive) instead. The desk date is the later of the business date and the property's calendar date in its time zone; the calendar date alone is not enough because the audit can roll the business date before midnight, and the business date alone is not enough because the SPA asks for the calendar date, which runs ahead of it between midnight and the audit. The wire `departureDate` stays the booked date. Every other stay keeps its booked departure. This differs from the `overstayHoldSync` hold (assignment and free rooms: business date + 1), which would hide an overstay from the SPA's today each night until the audit.)*
 3. **OOO** — `room_ooo` rows overlapping the window (`start_date < toExclusive AND end_date > fromDate`), where `toExclusive` is the calendar day after `toDate`.
 4. **`asOf`** — unix ms of the read clock. This is the watermark timestamp, not a CDC cursor.
 
@@ -263,7 +263,7 @@ Which **physical** rooms are free for a stay range. Type-level `GET /availabilit
 
 ### 6.1 Query
 
-Required: `fromDate`, `toDate` (arrival / departure, half-open occupancy: room is busy if an occupying stay has `arrival_date < toDate AND departure_date > fromDate`). Same 90-night cap and date validation as tape. Optional: `roomTypeId`.
+Required: `fromDate`, `toDate` (arrival / departure, half-open occupancy: room is busy if an occupying stay has `arrival_date < toDate AND departure_date > fromDate`). Same 90-night cap and date validation as tape. Optional: `roomTypeId`. *(Amended 2026-11-30: an overstaying guest's room is held by a different rule from the tape's display end; see roadmap R1.19.)*
 
 A room is **free** iff:
 
@@ -327,7 +327,7 @@ Body (all integers, `tabular-nums`):
 }
 ```
 
-`occupancy` uses the tape’s occupying predicate for that single night (`arrival_date <= date AND departure_date > date`). Unassigned occupying stays do **not** increment `occupiedRooms` (no physical room). They still increment `arrivals` / `inHouse` as applicable.
+`occupancy` uses the tape’s occupying predicate for that single night (`arrival_date <= date AND departure_date > date`). Unassigned occupying stays do **not** increment `occupiedRooms` (no physical room). They still increment `arrivals` / `inHouse` as applicable. *(Amended 2026-11-30: `occupiedRooms` uses the same display end as the tape, so a room held by an overstay counts on the desk date and earlier, never on a later date. It stays a distinct room count: an overstay and a guest pre-assigned to the same room count once.)*
 
 Do **not** use `availability_day.sold / physical` here (type ledger ≠ assigned rooms; oversell would lie to the desk).
 
@@ -403,7 +403,7 @@ On `subscribe` and on accept-if-query-dates-present: send a **snapshot** of that
 
 ### 8.4 Broadcast after existing mutations
 
-Add `broadcastFrontOffice(delta)` on `PropertyDO`, **sync**, no `await`. Iterates `this.ctx.getWebSockets('front-office')`, `deserializeAttachment()`, sends `delta` only if the payload overlaps the attached window (stay/OOO dates intersect, or a room-status change — those apply to every window).
+Add `broadcastFrontOffice(delta)` on `PropertyDO`, **sync**, no `await`. Iterates `this.ctx.getWebSockets('front-office')`, `deserializeAttachment()`, sends `delta` only if the payload overlaps the attached window (stay/OOO dates intersect, or a room-status change — those apply to every window). *(Amended 2026-11-30: a stay's dates here are its display dates, so a delta for an overstay reaches a window that includes the desk date. The desk date is read once per broadcast, not per socket.)*
 
 Hook **after** the existing successful SQLite write + outbox insert, before the RPC returns, for event types:
 

@@ -226,9 +226,9 @@ Results are capped at 10 rows, and each row adds `roomCode: string | null`. The 
 | `pending` | `pending` | Dashed amber | Pending |
 | OOO row | `blocked` | Hatched | Out of order, or its reason |
 
-`readFrontOfficeTape` returns only pending, confirmed and in-house stays, so the artifact's `departed` bar isn't drawn, and that read doesn't change. `today` stays `propertyLocalToday`, matching what `BoardSummary` already gets.
+`readFrontOfficeTape` returns only pending, confirmed and in-house stays, so the artifact's `departed` bar isn't drawn. *(Amended 2026-11-30: that read now returns an overstay through the desk date, the later of the business date and the property's calendar date, with its booked `departureDate` unchanged; see the tape spec §4.2.)* `today` stays `propertyLocalToday`, matching what `BoardSummary` already gets.
 
-**Half-day geometry.** Each day becomes two grid tracks. A bar runs from the second half of its arrival day to the first half of its departure day, so a departure and an arrival share a day without overlapping. A stay cut off by the window has a square end on that side. Day cells keep spanning both tracks and stay clickable where no bar covers them.
+**Half-day geometry.** Each day becomes two grid tracks. A bar runs from the second half of its arrival day to the first half of its departure day, so a departure and an arrival share a day without overlapping. A stay cut off by the window has a square end on that side. Day cells keep spanning both tracks and stay clickable where no bar covers them. *(Amended 2026-11-30: an overstay's bar is drawn as if the guest leaves tomorrow: it covers today and the first half of tomorrow. Its label and popover keep the booked dates. Where two bars or a maintenance bar overlap in one room, the room gets an extra row for each extra lane. The first row carries the housekeeping chip and the Dirty mark; later rows repeat only the room code.)*
 
 **`StayBar`**, new in web-pms, replaces `.tape-block`.
 - It is a button. Its accessible name states guest, word and dates; colour never stands alone. VIP and DND keep their test ids.

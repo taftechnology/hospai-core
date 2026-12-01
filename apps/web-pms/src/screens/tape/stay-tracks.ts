@@ -1,9 +1,23 @@
+import { addCalendarDays } from '@hospai/client-core';
+import { stayState } from '../../status/stay-state.js';
+
 export type StayTrackSpan = {
   colStart: number;
   colEnd: number;
   cutStart: boolean;
   cutEnd: boolean;
 };
+
+/**
+ * Where a stay's bar ends. An overstay (in house past its booked departure) is drawn through
+ * today, i.e. up to the day after it; every other stay ends at its booked departure. The bar's
+ * label and the popover keep the booked dates.
+ */
+export function stayDrawnEnd(status: string, departureDate: string, today: string | null): string {
+  return stayState(status, departureDate, today) === 'overstay' && today != null
+    ? addCalendarDays(today, 1)
+    : departureDate;
+}
 
 export function stayTracks(
   arrival: string,

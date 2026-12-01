@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { DISPLAY_STAY_END_SQL, deskDateOf, displayStayEnd } from './overstay-display.js';
 import { realPitrPort, RESTORE_ABORT_DELAY_MS, type PitrPort } from './pitr-port.js';
 import {
   type DomainEventMessage,
@@ -668,6 +669,7 @@ function isInclusiveTapeWindow(fromDate: string, toDate: string): boolean {
   return maxTo != null && toDate <= maxTo;
 }
 
+/** `departureDate` here is the display end (see `displayStayEnd`), not always the booked date. */
 function stayOverlapsWindow(
   fromDate: string,
   toDate: string,
@@ -15586,6 +15588,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     ooo: Array<{ oooId: string; roomId: string; startDate: string; endDate: string; reason: string | null }>;
   }> {
     this.assertRpcAvailable();
+    const desk = this.deskDateBindsSync();
     const typeId = roomTypeId ?? null;
     const roomRows = this.ctx.storage.sql
       .exec(
@@ -15619,8 +15622,10 @@ export class PropertyDO extends DurableObject<PmsEnv> {
          FROM reservation
          WHERE status IN ('pending', 'confirmed', 'checked_in')
            AND arrival_date <= ?
-           AND departure_date > ?`,
+           AND ${DISPLAY_STAY_END_SQL} > ?`,
         toDate,
+        desk.deskDate,
+        desk.deskEnd,
         fromDate,
       )
       .toArray() as Array<Parameters<PropertyDO['mapFrontDeskListRow']>[0] & { invoiced: number }>;
@@ -15813,6 +15818,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     occupancy: { occupiedRooms: number; sellableRooms: number };
   }> {
     this.assertRpcAvailable();
+    const desk = this.deskDateBindsSync();
     const count = (sql: string, ...bind: unknown[]): number => {
       const rows = this.ctx.storage.sql.exec(sql, ...bind).toArray() as Array<{ n: number }>;
       return Number(rows[0]?.n ?? 0);
@@ -15839,9 +15845,11 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       `SELECT COUNT(DISTINCT room_id) AS n FROM reservation
        WHERE status IN ('pending', 'confirmed', 'checked_in')
          AND arrival_date <= ?
-         AND departure_date > ?
+         AND ${DISPLAY_STAY_END_SQL} > ?
          AND room_id IS NOT NULL`,
       date,
+      desk.deskDate,
+      desk.deskEnd,
       date,
     );
     const sellableRooms = count(
@@ -16324,6 +16332,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     if (sockets.length === 0) return;
     const frame = JSON.stringify({ type: 'delta', asOf: Date.now(), ...delta });
     const now = Date.now();
+    const deskDate = this.deskDateSync();
     for (const ws of sockets) {
       const att = (ws.deserializeAttachment() ?? null) as FrontOfficeAttachment | null;
       if (!att) continue;
@@ -16344,7 +16353,12 @@ export class PropertyDO extends DurableObject<PmsEnv> {
         continue;
       }
       const blockHit = delta.blocks?.some((b) =>
-        stayOverlapsWindow(att.fromDate!, att.toDate!, b.arrivalDate, b.departureDate),
+        stayOverlapsWindow(
+          att.fromDate!,
+          att.toDate!,
+          b.arrivalDate,
+          displayStayEnd(b.status, b.departureDate, deskDate),
+        ),
       );
       const oooHit = delta.ooo?.some((o) =>
         oooOverlapsWindow(att.fromDate!, att.toDate!, o.startDate, o.endDate),
@@ -31589,13 +31603,34 @@ export class PropertyDO extends DurableObject<PmsEnv> {
   }
 
   private closedAtBusinessDateSync(closedAtMs: number): string {
-    const timeZone = this.readStoredTimeZoneSync() ?? 'UTC';
+    return this.propertyCalendarDateSync(closedAtMs);
+  }
+
+  /** The calendar date at `ms` in the property's stored time zone (UTC when unset or blank). */
+  private propertyCalendarDateSync(ms: number): string {
+    // `||`, not `??`: Intl throws on '', and a broadcast runs inside the write's transaction.
+    const timeZone = this.readStoredTimeZoneSync() || 'UTC';
     return new Intl.DateTimeFormat('en-CA', {
       timeZone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-    }).format(new Date(closedAtMs));
+    }).format(new Date(ms));
+  }
+
+  /**
+   * The desk date for display reads: the later of the business date and the property's calendar
+   * date. Unlike `overstayHoldSync` (assignment and free rooms: business date + 1), it follows the
+   * calendar date, which is what the SPA asks for between midnight and the night audit.
+   */
+  private deskDateSync(): string {
+    return deskDateOf(this.readBusinessDateSync(), this.propertyCalendarDateSync(Date.now()));
+  }
+
+  /** Desk date and the day after it: the binds for `DISPLAY_STAY_END_SQL`. */
+  private deskDateBindsSync(): { deskDate: string; deskEnd: string } {
+    const deskDate = this.deskDateSync();
+    return { deskDate, deskEnd: enumerateFromDate(deskDate, 2)[1]! };
   }
 
   private postedReceivableMinorSync(folioWindowId: string): number {

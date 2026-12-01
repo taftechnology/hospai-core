@@ -176,3 +176,141 @@ describe('tape keyboard grid', () => {
     await waitFor(() => expect(document.activeElement).toBe(bar));
   });
 });
+
+describe('tape overstay bars and lanes', () => {
+  const room = { roomId: 'rm_1', roomTypeId: 'rt_king', code: '101', status: 'dirty', floor: '1' };
+  const overstay = {
+    reservationId: 'res_over',
+    guestRef: 'g_over',
+    status: 'checked_in',
+    arrivalDate: '2026-08-10',
+    departureDate: '2026-08-12',
+    roomId: 'rm_1',
+  };
+  const arrivalToday = {
+    reservationId: 'res_arr',
+    guestRef: 'g_arr',
+    status: 'confirmed',
+    arrivalDate: '2026-08-14',
+    departureDate: '2026-08-16',
+    roomId: 'rm_1',
+  };
+
+  function mockTape(blocks: unknown[], ooo: unknown[] = [], rooms: unknown[] = [room]) {
+    getFrontOfficeTape.mockResolvedValue({
+      ok: true,
+      fromDate: '2026-08-13',
+      toDate: '2026-08-15',
+      asOf: 1,
+      rooms,
+      blocks,
+      ooo,
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    listRoomTypes.mockResolvedValue({ ok: true, roomTypes: [{ roomTypeId: 'rt_king', name: 'King' }] });
+    postGuestsBatch.mockResolvedValue({
+      ok: true,
+      guests: {},
+      states: {
+        g_over: { kind: 'resolved', displayName: 'Mira Late' },
+        g_arr: { kind: 'resolved', displayName: 'Noor Early' },
+      },
+    });
+    getFrontOfficeSummary.mockResolvedValue({
+      ok: true,
+      date: '2026-08-14',
+      asOf: 1,
+      arrivals: 0,
+      departuresDue: 0,
+      departed: 0,
+      inHouse: 0,
+      overstay: 0,
+      occupancy: { occupiedRooms: 0, sellableRooms: 1 },
+    });
+    getMe.mockResolvedValue({ permissions: ['inventory:read', 'folio:read'] });
+    getFolio.mockResolvedValue({ balanceMinor: 500 });
+    getAvailability.mockResolvedValue({ ok: true, items: [] });
+  });
+
+  afterEach(() => cleanup());
+
+  it('draws an overstay through today even though its booked stay ended before the window', async () => {
+    mockTape([overstay]);
+    renderTape();
+    const bar = await screen.findByRole('button', { name: /Mira Late/ });
+    // Name and popover stay on the booked dates.
+    expect(bar).toHaveAccessibleName('Mira Late, Overstay, 10 Aug 2026 – 12 Aug 2026');
+    // Cut at the window start, ending after today (2026-08-14).
+    expect(bar.style.getPropertyValue('--tape-col-start')).toBe('2');
+    expect(bar.style.getPropertyValue('--tape-col-end')).toBe('7');
+    fireEvent.click(bar);
+    expect(await screen.findByText('10 Aug 2026 – 12 Aug 2026')).toBeInTheDocument();
+  });
+
+  it('a room with no overlap is one row with one room header', async () => {
+    mockTape([{ ...arrivalToday }]);
+    renderTape();
+    await screen.findByRole('button', { name: /Noor Early/ });
+    expect(screen.getAllByText('101')).toHaveLength(1);
+    const only = screen.getByText('101').closest('.tape-row') as HTMLElement;
+    expect(only.querySelectorAll('.ui-stay')).toHaveLength(1);
+    expect(only.querySelector('.tape-room')!.children.length).toBe(2);
+  });
+
+  it('an overstay and a pre-assigned arrival in one room are two lanes, both reachable by keyboard', async () => {
+    mockTape([arrivalToday, overstay]);
+    renderTape();
+    const over = await screen.findByRole('button', { name: /Mira Late/ });
+    const arr = await screen.findByRole('button', { name: /Noor Early/ });
+    const overRow = over.closest('.tape-row') as HTMLElement;
+    const arrRow = arr.closest('.tape-row') as HTMLElement;
+    expect(overRow).not.toBe(arrRow);
+    // The overstay (earlier arrival) is lane 1, with the housekeeping chip; the extra lane names
+    // the room without repeating the chip.
+    expect(overRow.nextElementSibling).toBe(arrRow);
+    expect(overRow.querySelector('.tape-room')).toHaveTextContent('101');
+    expect(arrRow.querySelector('.tape-room')).toHaveTextContent('101');
+    expect(overRow.querySelector('.tape-room')!.children.length).toBe(2);
+    expect(arrRow.querySelector('.tape-room')!.children.length).toBe(1);
+    // One tab stop in the whole grid.
+    const grid = screen.getByRole('grid', { name: 'Room plan' });
+    expect(grid.querySelectorAll('[tabindex="0"]').length).toBe(1);
+    // Arrow down from the first lane reaches the second lane's bar (column of today).
+    const todayCell = Array.from(overRow.querySelectorAll('[role="gridcell"]'))[1] as HTMLElement;
+    todayCell.focus();
+    fireEvent.focus(todayCell);
+    fireEvent.keyDown(overRow, { key: 'ArrowDown', bubbles: true });
+    await waitFor(() => expect(document.activeElement).toBe(arr));
+    expect(grid.querySelectorAll('[tabindex="0"]').length).toBe(1);
+    fireEvent.keyDown(arrRow, { key: 'ArrowUp', bubbles: true });
+    await waitFor(() => expect(document.activeElement).toBe(over));
+  });
+
+  it('the Dirty mark shows in the first lane only', async () => {
+    mockTape([
+      { ...arrivalToday, reservationId: 'res_a', arrivalDate: '2026-08-13' },
+      { ...overstay, reservationId: 'res_b', status: 'confirmed', arrivalDate: '2026-08-13', departureDate: '2026-08-16' },
+    ]);
+    renderTape();
+    await screen.findAllByRole('button', { name: /Noor Early|Mira Late/ });
+    const rows = screen.getAllByText('101').map((el) => el.closest('.tape-row') as HTMLElement);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.querySelectorAll('.room-cond--dirty').length).toBe(1);
+    expect(rows[1]!.querySelectorAll('.room-cond--dirty').length).toBe(0);
+  });
+
+  it('an overstay and an out-of-order range in one room both stay visible', async () => {
+    mockTape(
+      [overstay],
+      [{ oooId: 'ooo_1', roomId: 'rm_1', startDate: '2026-08-14', endDate: '2026-08-15', reason: 'Leak' }],
+    );
+    renderTape();
+    const over = await screen.findByRole('button', { name: /Mira Late/ });
+    const maintenance = await screen.findByLabelText('Maintenance · Leak');
+    expect(over.closest('.tape-row')).not.toBe(maintenance.closest('.tape-row'));
+    expect(screen.getAllByText('101')).toHaveLength(2);
+  });
+});

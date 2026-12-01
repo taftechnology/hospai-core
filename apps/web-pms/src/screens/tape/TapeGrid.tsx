@@ -1,6 +1,7 @@
 import { addCalendarDays, type FrontDeskItem, type GuestRowState } from '@hospai/client-core';
 import { Link } from 'react-router';
 import {
+  Fragment,
   useCallback,
   useEffect,
   useRef,
@@ -10,7 +11,7 @@ import {
 import { RoomStatus } from '@hospai/ui-kit';
 import { bookHref } from '../../status/book-href.js';
 import { useFormat } from '../../shell/PropertyFormat.js';
-import { assignLanes, stayTracks, type StayTrackSpan } from './stay-tracks.js';
+import { assignLanes, stayDrawnEnd, stayTracks, type StayTrackSpan } from './stay-tracks.js';
 import { BlockedBar, StayBar } from './StayBar.js';
 import { TapeFreeRow } from './TapeFreeRow.js';
 import type { TapeCondition } from './tape-filter.js';
@@ -43,6 +44,32 @@ function blockTypeId(block: FrontDeskItem): string {
 }
 
 type FocusCell = { row: number; col: number };
+
+type StayLaneItem = {
+  kind: 'stay';
+  block: FrontDeskItem;
+  span: StayTrackSpan;
+  colStart: number;
+  colEnd: number;
+  arrivalDate: string;
+  order: number;
+};
+type OooLaneItem = {
+  kind: 'ooo';
+  row: OooRow;
+  span: StayTrackSpan;
+  colStart: number;
+  colEnd: number;
+  arrivalDate: string;
+  order: number;
+};
+type RoomLaneItem = StayLaneItem | OooLaneItem;
+
+type GroupLayout = {
+  unassignedLanes: StayLaneItem[][];
+  /** Lanes per room; always at least one (an empty room is one empty lane). */
+  roomLanes: Map<string, RoomLaneItem[][]>;
+};
 
 function spanCoversDay(span: StayTrackSpan, dayIndex: number): boolean {
   const cellStart = 2 + dayIndex * 2;
@@ -131,20 +158,57 @@ export function TapeGrid({
     }
   }
 
+  /** The bar a block draws, or null when it is outside the window. Overstays run through today. */
+  function stayItem(block: FrontDeskItem, order: number): StayLaneItem | null {
+    const arrivalDate = block.arrivalDate ?? from;
+    const span = stayTracks(
+      arrivalDate,
+      stayDrawnEnd(block.status, block.departureDate, today),
+      dates,
+    );
+    if (!span) return null;
+    return { kind: 'stay', block, span, colStart: span.colStart, colEnd: span.colEnd, arrivalDate, order };
+  }
+
+  const layouts = new Map<string, GroupLayout>();
   let totalDataRows = 1;
   for (const g of groups) {
-    const unassigned = unassignedByType.get(g.typeId) ?? [];
-    if (unassigned.length > 0) {
-      const withSpans = unassigned
-        .map((block) => {
-          const span = stayTracks(block.arrivalDate ?? from, block.departureDate, dates);
+    const unassignedLanes = assignLanes(
+      (unassignedByType.get(g.typeId) ?? [])
+        .map((block, i) => stayItem(block, i))
+        .filter((x): x is StayLaneItem => x != null),
+    );
+    const roomLanes = new Map<string, RoomLaneItem[][]>();
+    for (const room of g.rooms) {
+      // Stays first, then maintenance, so a tie in arrival keeps today's DOM order. The earlier
+      // arrival (an overstay) takes the first lane; only a real overlap adds a lane.
+      const stays = (assignedByRoom.get(room.roomId) ?? [])
+        .map((block, i) => stayItem(block, i))
+        .filter((x): x is StayLaneItem => x != null);
+      const blocked = ooo
+        .filter((row) => row.roomId === room.roomId)
+        .map((row, i): OooLaneItem | null => {
+          const span = stayTracks(row.startDate, row.endDate, dates);
           if (!span) return null;
-          return { block, span, colStart: span.colStart, colEnd: span.colEnd, arrivalDate: block.arrivalDate ?? from };
+          return {
+            kind: 'ooo',
+            row,
+            span,
+            colStart: span.colStart,
+            colEnd: span.colEnd,
+            arrivalDate: row.startDate,
+            order: stays.length + i,
+          };
         })
-        .filter((x): x is NonNullable<typeof x> => x != null);
-      totalDataRows += assignLanes(withSpans).length;
+        .filter((x): x is OooLaneItem => x != null);
+      const lanes = assignLanes<RoomLaneItem>([...stays, ...blocked]).map((lane) =>
+        [...lane].sort((x, y) => x.order - y.order),
+      );
+      roomLanes.set(room.roomId, lanes.length > 0 ? lanes : [[]]);
+      totalDataRows += roomLanes.get(room.roomId)!.length;
     }
-    totalDataRows += g.rooms.length;
+    layouts.set(g.typeId, { unassignedLanes, roomLanes });
+    totalDataRows += unassignedLanes.length;
   }
   const [focus, setFocus] = useState<FocusCell>({ row: 1, col: 0 });
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -229,21 +293,7 @@ export function TapeGrid({
 
       {groups.map((g) => {
         const typeName = typeLabel(g.typeId, typeRows);
-        const unassigned = unassignedByType.get(g.typeId) ?? [];
-        const withSpans = unassigned
-          .map((block) => {
-            const span = stayTracks(block.arrivalDate ?? from, block.departureDate, dates);
-            if (!span) return null;
-            return {
-              block,
-              span,
-              colStart: span.colStart,
-              colEnd: span.colEnd,
-              arrivalDate: block.arrivalDate ?? from,
-            };
-          })
-          .filter((x): x is NonNullable<typeof x> => x != null);
-        const unassignedLanes = assignLanes(withSpans);
+        const { unassignedLanes, roomLanes } = layouts.get(g.typeId)!;
 
         return (
           <section key={g.typeId}>
@@ -320,96 +370,99 @@ export function TapeGrid({
               );
             })}
             {g.rooms.map((room) => {
-              const rIdx = renderRow++;
-              const roomBlocks = assignedByRoom.get(room.roomId) ?? [];
-              const roomBarSpans = roomBlocks
-                .map((block) => stayTracks(block.arrivalDate ?? from, block.departureDate, dates))
-                .filter((span): span is StayTrackSpan => span != null);
+              const lanes = roomLanes.get(room.roomId)!;
               return (
-                <div
-                  key={room.roomId}
-                  className="tape-row content-visibility-auto"
-                  role="row"
-                  style={{ ['--tape-cols' as string]: tapeCols }}
-                >
-                  <div className="tape-room min-w-0" role="rowheader">
-                    <b>{room.code}</b>
-                    <RoomStatus status={room.status} />
-                  </div>
-                  {dates.map((d, i) => {
-                    const bookable = today != null && d >= today;
-                    const col = i;
-                    if (bookable) {
-                      return (
-                        <Link
-                          key={d}
-                          to={bookHref({
-                            arrival: d,
-                            departure: addCalendarDays(d, 1),
-                            roomTypeId: room.roomTypeId,
-                            roomId: room.roomId,
-                          })}
-                          aria-label={`Book ${typeName} on ${date(d)}`}
-                          className={`tape-cell tape-cell--bookable${d === today ? ' tape-cell--today' : ''}${dirtyHere(room.roomId, d) ? ' tape-cell--state' : ''}`}
-                          role="gridcell"
-                          tabIndex={cellTabIndexFor(rIdx, col, focus, roomBarSpans)}
-                          onFocus={() => setFocus({ row: rIdx, col })}
-                          style={{ ['--tape-col' as string]: String(2 + i * 2) }}
-                        >
-                          {dirtyHere(room.roomId, d) ? (
-                            <span className="room-cond room-cond--dirty">Dirty</span>
-                          ) : null}
-                        </Link>
-                      );
-                    }
+                <Fragment key={room.roomId}>
+                  {lanes.map((lane, li) => {
+                    const rIdx = renderRow++;
+                    const first = li === 0;
+                    const laneBarSpans = lane
+                      .filter((item): item is StayLaneItem => item.kind === 'stay')
+                      .map((item) => item.span);
                     return (
                       <div
-                        key={d}
-                        className={`tape-cell${d === today ? ' tape-cell--today' : ''}${dirtyHere(room.roomId, d) ? ' tape-cell--state' : ''}`}
-                        role="gridcell"
-                        tabIndex={cellTabIndexFor(rIdx, col, focus, roomBarSpans)}
-                        onFocus={() => setFocus({ row: rIdx, col })}
-                        style={{ ['--tape-col' as string]: String(2 + i * 2) }}
+                        key={first ? room.roomId : `${room.roomId}-lane-${li}`}
+                        className="tape-row content-visibility-auto"
+                        role="row"
+                        style={{ ['--tape-cols' as string]: tapeCols }}
                       >
-                        {dirtyHere(room.roomId, d) ? (
-                          <span className="room-cond room-cond--dirty">Dirty</span>
-                        ) : null}
+                        <div className="tape-room min-w-0" role="rowheader">
+                          <b>{room.code}</b>
+                          {first ? <RoomStatus status={room.status} /> : null}
+                        </div>
+                        {dates.map((d, i) => {
+                          const bookable = today != null && d >= today;
+                          const col = i;
+                          const dirty = first && dirtyHere(room.roomId, d);
+                          if (bookable) {
+                            return (
+                              <Link
+                                key={d}
+                                to={bookHref({
+                                  arrival: d,
+                                  departure: addCalendarDays(d, 1),
+                                  roomTypeId: room.roomTypeId,
+                                  roomId: room.roomId,
+                                })}
+                                aria-label={`Book ${typeName} on ${date(d)}`}
+                                className={`tape-cell tape-cell--bookable${d === today ? ' tape-cell--today' : ''}${dirty ? ' tape-cell--state' : ''}`}
+                                role="gridcell"
+                                tabIndex={cellTabIndexFor(rIdx, col, focus, laneBarSpans)}
+                                onFocus={() => setFocus({ row: rIdx, col })}
+                                style={{ ['--tape-col' as string]: String(2 + i * 2) }}
+                              >
+                                {dirty ? <span className="room-cond room-cond--dirty">Dirty</span> : null}
+                              </Link>
+                            );
+                          }
+                          return (
+                            <div
+                              key={d}
+                              className={`tape-cell${d === today ? ' tape-cell--today' : ''}${dirty ? ' tape-cell--state' : ''}`}
+                              role="gridcell"
+                              tabIndex={cellTabIndexFor(rIdx, col, focus, laneBarSpans)}
+                              onFocus={() => setFocus({ row: rIdx, col })}
+                              style={{ ['--tape-col' as string]: String(2 + i * 2) }}
+                            >
+                              {dirty ? <span className="room-cond room-cond--dirty">Dirty</span> : null}
+                            </div>
+                          );
+                        })}
+                        {lane.map((item) => {
+                          if (item.kind === 'ooo') {
+                            return (
+                              <BlockedBar
+                                key={item.row.oooId}
+                                label={oooBarLabel(item.row.reason)}
+                                span={item.span}
+                              />
+                            );
+                          }
+                          const { block, span } = item;
+                          return (
+                            <StayBar
+                              key={block.reservationId}
+                              block={block}
+                              state={states[block.guestRef]}
+                              span={span}
+                              today={today}
+                              roomCode={room.code}
+                              roomTypeName={typeName}
+                              tabIndex={barTabIndexFor(rIdx, focus, span)}
+                              onFocus={() => {
+                                const col =
+                                  focus.row === rIdx && spanCoversDay(span, focus.col)
+                                    ? focus.col
+                                    : dates.findIndex((_, dayIdx) => spanCoversDay(span, dayIdx));
+                                if (col >= 0) setFocus({ row: rIdx, col });
+                              }}
+                            />
+                          );
+                        })}
                       </div>
                     );
                   })}
-                  {roomBlocks.map((block) => {
-                    const span = stayTracks(block.arrivalDate ?? from, block.departureDate, dates);
-                    if (!span) return null;
-                    return (
-                      <StayBar
-                        key={block.reservationId}
-                        block={block}
-                        state={states[block.guestRef]}
-                        span={span}
-                        today={today}
-                        roomCode={room.code}
-                        roomTypeName={typeName}
-                        tabIndex={barTabIndexFor(rIdx, focus, span)}
-                        onFocus={() => {
-                          const col =
-                            focus.row === rIdx && spanCoversDay(span, focus.col)
-                              ? focus.col
-                              : dates.findIndex((_, dayIdx) => spanCoversDay(span, dayIdx));
-                          if (col >= 0) setFocus({ row: rIdx, col });
-                        }}
-                      />
-                    );
-                  })}
-                  {ooo
-                    .filter((row) => row.roomId === room.roomId)
-                    .map((row) => {
-                      const span = stayTracks(row.startDate, row.endDate, dates);
-                      if (!span) return null;
-                      return (
-                        <BlockedBar key={row.oooId} label={oooBarLabel(row.reason)} span={span} />
-                      );
-                    })}
-                </div>
+                </Fragment>
               );
             })}
           </section>

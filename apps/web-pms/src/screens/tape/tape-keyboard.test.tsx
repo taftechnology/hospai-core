@@ -42,11 +42,11 @@ vi.mock('../../status/property-local-today.js', () => ({
 
 import { TapeChartScreen } from '../TapeChartScreen.js';
 
-function renderTape() {
+function renderTape(search = '?from=2026-08-13&to=2026-08-15') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[{ pathname: '/board', search: '?from=2026-08-13&to=2026-08-15' }]}>
+      <MemoryRouter initialEntries={[{ pathname: '/board', search }]}>
         <TapeChartScreen />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -196,11 +196,15 @@ describe('tape overstay bars and lanes', () => {
     roomId: 'rm_1',
   };
 
-  function mockTape(blocks: unknown[], ooo: unknown[] = [], rooms: unknown[] = [room]) {
+  function mockTape(
+    blocks: unknown[],
+    ooo: unknown[] = [],
+    rooms: unknown[] = [room],
+    window = { fromDate: '2026-08-13', toDate: '2026-08-15' },
+  ) {
     getFrontOfficeTape.mockResolvedValue({
       ok: true,
-      fromDate: '2026-08-13',
-      toDate: '2026-08-15',
+      ...window,
       asOf: 1,
       rooms,
       blocks,
@@ -312,5 +316,27 @@ describe('tape overstay bars and lanes', () => {
     const maintenance = await screen.findByLabelText('Maintenance · Leak');
     expect(over.closest('.tape-row')).not.toBe(maintenance.closest('.tape-row'));
     expect(screen.getAllByText('101')).toHaveLength(2);
+  });
+
+  it('a guest due out on the first day draws a half-day bar and shares a row with an arrival that day', async () => {
+    // The window starts today (2026-08-14), the day this guest is due out: not an overstay.
+    const dueOut = {
+      reservationId: 'res_due',
+      guestRef: 'g_over',
+      status: 'checked_in',
+      arrivalDate: '2026-08-12',
+      departureDate: '2026-08-14',
+      roomId: 'rm_1',
+    };
+    const arrivesFirstDay = { ...arrivalToday, arrivalDate: '2026-08-14', departureDate: '2026-08-16' };
+    mockTape([dueOut, arrivesFirstDay], [], [room], { fromDate: '2026-08-14', toDate: '2026-08-16' });
+    renderTape('?from=2026-08-14&to=2026-08-16');
+    const due = await screen.findByRole('button', { name: /Mira Late/ });
+    const arr = await screen.findByRole('button', { name: /Noor Early/ });
+    expect(due).toHaveAttribute('data-cut-start');
+    expect(due.style.getPropertyValue('--tape-col-start')).toBe('2');
+    expect(due.style.getPropertyValue('--tape-col-end')).toBe('3');
+    expect(arr.closest('.tape-row')).toBe(due.closest('.tape-row'));
+    expect(screen.getAllByText('101')).toHaveLength(1);
   });
 });

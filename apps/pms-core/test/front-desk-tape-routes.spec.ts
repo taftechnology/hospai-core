@@ -766,8 +766,13 @@ describe('overstay on the tape and in occupancy (desk date rule)', () => {
       status: 'checked_out',
       roomId: rooms.other,
     });
-    const ids = (await tapeOf(propertyId, actor, A, A)).blocks.map((b) => b.reservationId);
-    expect(ids).not.toContain('res_due_today');
+    const dueTape = await tapeOf(propertyId, actor, A, A);
+    const ids = dueTape.blocks.map((b) => b.reservationId);
+    // Due out on the first day: drawn as the half-day bar, with its booked departure and room.
+    expect(dueTape.blocks.find((b) => b.reservationId === 'res_due_today')).toMatchObject({
+      departureDate: A,
+      roomId: rooms.over,
+    });
     expect(ids).not.toContain('res_conf_past');
     expect(ids).not.toContain('res_pend_past');
     expect(ids).not.toContain('res_out_past');
@@ -784,6 +789,52 @@ describe('overstay on the tape and in occupancy (desk date rule)', () => {
     expect((await summaryOf(propertyId, actor, A)).occupancy.occupiedRooms).toBe(1);
     expect((await summaryOf(propertyId, actor, addCalendarDays(A, 1))).occupancy.occupiedRooms).toBe(1);
     expect((await summaryOf(propertyId, actor, addCalendarDays(A, 2))).occupancy.occupiedRooms).toBe(0);
+  });
+
+  it('a checked-in guest due out on the first day is on the tape, a day later is not, and only for checked_in', async () => {
+    const actor = 'user_due_first_day';
+    const { propertyId, A, rooms, addStay } = await seedOverstayHotel(actor);
+    const dueOn = addCalendarDays(A, 3);
+    await addStay({
+      id: 'res_due_in',
+      arrival: addCalendarDays(A, -1),
+      departure: dueOn,
+      status: 'checked_in',
+      roomId: rooms.over,
+    });
+    await addStay({
+      id: 'res_due_unassigned',
+      arrival: addCalendarDays(A, -1),
+      departure: dueOn,
+      status: 'checked_in',
+    });
+    // Same-day arrival and departure on the first day is not a half-day bar.
+    await addStay({
+      id: 'res_same_day',
+      arrival: dueOn,
+      departure: dueOn,
+      status: 'checked_in',
+      roomId: rooms.other,
+    });
+    for (const status of ['confirmed', 'pending', 'checked_out']) {
+      await addStay({
+        id: `res_${status}_due`,
+        arrival: addCalendarDays(A, -1),
+        departure: dueOn,
+        status,
+        roomId: rooms.other,
+      });
+    }
+    const first = await tapeOf(propertyId, actor, dueOn, addCalendarDays(dueOn, 2));
+    expect(first.blocks.map((b) => b.reservationId).sort()).toEqual(['res_due_in', 'res_due_unassigned']);
+    expect(first.blocks.find((b) => b.reservationId === 'res_due_in')).toMatchObject({
+      departureDate: dueOn,
+      roomId: rooms.over,
+    });
+    const nextDay = addCalendarDays(dueOn, 1);
+    expect((await tapeOf(propertyId, actor, nextDay, addCalendarDays(nextDay, 2))).blocks).toEqual([]);
+    // The stay still counts as in house on its nights, and not on the departure night.
+    expect((await summaryOf(propertyId, actor, dueOn)).occupancy.occupiedRooms).toBe(0);
   });
 
   it('availability and free rooms still follow the booked dates and the overstay hold', async () => {

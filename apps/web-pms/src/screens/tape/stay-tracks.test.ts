@@ -69,6 +69,20 @@ describe('assignLanes', () => {
   });
 });
 
+describe('a due-out guest on the first day', () => {
+  it('shares one lane with an arrival on that day', () => {
+    const dueOut = stayTracks('2026-08-08', '2026-08-10', window)!;
+    const arrival = stayTracks('2026-08-10', '2026-08-12', window)!;
+    expect(dueOut).toEqual({ colStart: 2, colEnd: 3, cutStart: true, cutEnd: false });
+    expect(dueOut.colEnd).toBeLessThanOrEqual(arrival.colStart);
+    const lanes = assignLanes([
+      { ...dueOut, arrivalDate: '2026-08-08' },
+      { ...arrival, arrivalDate: '2026-08-10' },
+    ]);
+    expect(lanes).toHaveLength(1);
+  });
+});
+
 describe('stayDrawnEnd', () => {
   it('an overstay is drawn through today, to the day after it', () => {
     expect(stayDrawnEnd('checked_in', '2026-08-12', '2026-08-14')).toBe('2026-08-15');

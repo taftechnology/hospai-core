@@ -1,3 +1,4 @@
+import { runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import {
   AUDIT_WRITER_COMMAND_IDS,
@@ -855,5 +856,177 @@ describe('rooms.set_ooo_range', () => {
     expect(rows.some((r) => JSON.stringify(r.afterJson).includes('clean'))).toBe(true);
     expect(rows.some((r) => JSON.stringify(r.beforeJson).includes('dirty'))).toBe(true);
     expect(AUDIT_WRITER_COMMAND_IDS.has('rooms.update_status')).toBe(false);
+  });
+});
+
+describe('rooms.set_ooo_range and overstays (desk date rule)', () => {
+  /** A UTC hotel with one room (rm_1). The business date is set to `open`, the calendar date. */
+  async function setupOverstay(name: string) {
+    const { stub, orgId } = await provisionedPropertyStub(name, 'UTC', 'USD');
+    const org = orgStub(orgId);
+    await org.ensureMetaOrgId(orgId);
+    const { guestRef, piiKeyId } = await createGuest(org, name, `guest_${name}`, 'Late Guest');
+    const added = await addRoomType(stub, 'rt_king', 5);
+    await createRoom(stub, 'rm_1', '101');
+    await stub.setBusinessDateForTest(added.fromDate);
+    const addStay = (input: {
+      id: string;
+      arrival: string;
+      departure: string;
+      status: string;
+      roomId?: string;
+    }) =>
+      stub.insertReservationForTest({
+        reservationId: input.id,
+        roomTypeId: 'rt_king',
+        guestRef,
+        piiKeyId,
+        arrivalDate: input.arrival,
+        departureDate: input.departure,
+        status: input.status,
+        roomId: input.roomId ?? 'rm_1',
+      });
+    return { stub, open: added.fromDate, addStay };
+  }
+
+  const roomStatus = async (stub: DurableObjectStub<PropertyDO>) =>
+    (await stub.listRooms()).rooms.find((r) => r.roomId === 'rm_1')?.status;
+  const oooRows = (stub: DurableObjectStub<PropertyDO>) =>
+    runInDurableObject(stub, (_i, state) =>
+      state.storage.sql.exec(`SELECT ooo_id FROM room_ooo`).toArray(),
+    );
+
+  it('a. an overstay in the room refuses a block from the desk date; none is written; ok after check-out', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-a-${crypto.randomUUID()}`);
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(open, -3),
+      departure: addCalendarDays(open, -1),
+      status: 'checked_in',
+    });
+    const statusBefore = await roomStatus(stub);
+    const blockedBefore = (await stub.readAvailabilityDay('rt_king', open))?.blocked;
+    const block = { roomId: 'rm_1', startDate: open, endDate: addCalendarDays(open, 2) };
+    expect(await setOoo(stub, block, 'ooo-ov-a1')).toMatchObject({
+      ok: false,
+      error: OOO_ROOM_ASSIGNED,
+      reservationId: 'res_over',
+    });
+    expect(await oooRows(stub)).toEqual([]);
+    expect((await stub.readAvailabilityDay('rt_king', open))?.blocked).toBe(blockedBefore);
+    expect(await roomStatus(stub)).toBe(statusBefore);
+
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(`UPDATE reservation SET status = 'checked_out' WHERE reservation_id = 'res_over'`);
+    });
+    expect(await setOoo(stub, block, 'ooo-ov-a2')).toMatchObject({ ok: true });
+  });
+
+  it('b. a block starting the day after the desk date is accepted', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-b-${crypto.randomUUID()}`);
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(open, -3),
+      departure: addCalendarDays(open, -1),
+      status: 'checked_in',
+    });
+    expect(
+      await setOoo(
+        stub,
+        { roomId: 'rm_1', startDate: addCalendarDays(open, 1), endDate: addCalendarDays(open, 3) },
+        'ooo-ov-b',
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('c. between midnight and the audit, the business date and the calendar date are both refused', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-c-${crypto.randomUUID()}`);
+    const businessDate = addCalendarDays(open, -1);
+    await stub.setBusinessDateForTest(businessDate);
+    // Booked to leave on the business date, so it is an overstay now that the calendar is a day ahead.
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(open, -3),
+      departure: businessDate,
+      status: 'checked_in',
+    });
+    expect(
+      await setOoo(stub, { roomId: 'rm_1', startDate: businessDate, endDate: open }, 'ooo-ov-c1'),
+    ).toMatchObject({ ok: false, error: OOO_ROOM_ASSIGNED, reservationId: 'res_over' });
+    expect(
+      await setOoo(stub, { roomId: 'rm_1', startDate: open, endDate: addCalendarDays(open, 2) }, 'ooo-ov-c2'),
+    ).toMatchObject({ ok: false, error: OOO_ROOM_ASSIGNED, reservationId: 'res_over' });
+    expect(await oooRows(stub)).toEqual([]);
+  });
+
+  it('d. a guest due out on the desk date does not stop a block starting that day', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-d-${crypto.randomUUID()}`);
+    await addStay({
+      id: 'res_due',
+      arrival: addCalendarDays(open, -2),
+      departure: open,
+      status: 'checked_in',
+    });
+    expect(
+      await setOoo(stub, { roomId: 'rm_1', startDate: open, endDate: addCalendarDays(open, 2) }, 'ooo-ov-d'),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('e. extending a block earlier onto an overstay night is refused; shrink and release still work', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-e-${crypto.randomUUID()}`);
+    const created = await setOoo(
+      stub,
+      { roomId: 'rm_1', startDate: addCalendarDays(open, 2), endDate: addCalendarDays(open, 5) },
+      'ooo-ov-e0',
+    );
+    if (!created.ok) throw new Error('expected ok');
+    await addStay({
+      id: 'res_over',
+      arrival: addCalendarDays(open, -3),
+      departure: addCalendarDays(open, -1),
+      status: 'checked_in',
+    });
+    const edit = (startDate: string, endDate: string, extra: Record<string, string> = {}) => ({
+      roomId: 'rm_1',
+      oooId: created.oooId,
+      startDate,
+      endDate,
+      ...extra,
+    });
+    // Pulling the start back to the desk date adds the overstay's night.
+    expect(
+      await setOoo(stub, edit(open, addCalendarDays(open, 5)), 'ooo-ov-e1'),
+    ).toMatchObject({ ok: false, error: OOO_ROOM_ASSIGNED, reservationId: 'res_over' });
+    // Only adding the night after it is fine.
+    expect(
+      await setOoo(stub, edit(addCalendarDays(open, 1), addCalendarDays(open, 5)), 'ooo-ov-e2'),
+    ).toMatchObject({ ok: true });
+    // Shrink and release add no nights, so the overstay does not matter.
+    expect(
+      await setOoo(stub, edit(addCalendarDays(open, 1), addCalendarDays(open, 4)), 'ooo-ov-e3'),
+    ).toMatchObject({ ok: true });
+    expect(
+      await setOoo(stub, edit(open, open, { releaseReason: 'Repaired' }), 'ooo-ov-e4'),
+    ).toMatchObject({ ok: true });
+    expect(await oooRows(stub)).toEqual([]);
+  });
+
+  it('f. a confirmed or pending stay past its booked departure is not extended and does not block', async () => {
+    const { stub, open, addStay } = await setupOverstay(`ooo-ov-f-${crypto.randomUUID()}`);
+    await addStay({
+      id: 'res_conf_past',
+      arrival: addCalendarDays(open, -3),
+      departure: addCalendarDays(open, -1),
+      status: 'confirmed',
+    });
+    await addStay({
+      id: 'res_pend_past',
+      arrival: addCalendarDays(open, -3),
+      departure: addCalendarDays(open, -1),
+      status: 'pending',
+    });
+    expect(
+      await setOoo(stub, { roomId: 'rm_1', startDate: open, endDate: addCalendarDays(open, 2) }, 'ooo-ov-f'),
+    ).toMatchObject({ ok: true });
   });
 });

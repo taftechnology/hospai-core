@@ -390,4 +390,44 @@ describe('rooms OOO HTTP [104]', () => {
       reservationId: 'res_ooo_http',
     });
   });
+
+  it('an overstay in the room → 422 ooo_room_assigned with its reservationId', async () => {
+    const actor = 'user_ooo_http_overstay';
+    const { propertyId, open, guestRef, stub, orgId } = await provisionHotel(actor);
+    expect(
+      (
+        await postRoom(propertyId, actor, {
+          roomId: 'rm_ov',
+          roomTypeId: 'rt_king',
+          code: '103',
+          idempotencyKey: 'idem-rm-ov',
+        })
+      ).status,
+    ).toBe(201);
+    const guest = await createGuest(testOrgStub(orgId), propertyId, `guest_ov_${propertyId}`, 'Late Guest', {
+      kind: 'user',
+      userId: actor,
+    });
+    await stub.setBusinessDateForTest(open);
+    await stub.insertReservationForTest({
+      reservationId: 'res_ooo_overstay',
+      roomTypeId: 'rt_king',
+      guestRef,
+      piiKeyId: guest.piiKeyId,
+      arrivalDate: addCalendarDays(open, -3),
+      departureDate: addCalendarDays(open, -1),
+      status: 'checked_in',
+      roomId: 'rm_ov',
+    });
+    const res = await postOoo(propertyId, actor, 'rm_ov', {
+      startDate: open,
+      endDate: addCalendarDays(open, 1),
+      idempotencyKey: 'idem-overstay',
+    });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({
+      error: OOO_ROOM_ASSIGNED,
+      reservationId: 'res_ooo_overstay',
+    });
+  });
 });

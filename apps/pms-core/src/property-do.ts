@@ -1,5 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import { DISPLAY_STAY_END_SQL, deskDateOf, displayStayEnd } from './overstay-display.js';
+import {
+  DISPLAY_STAY_END_SQL,
+  STAY_IN_WINDOW_SQL,
+  deskDateOf,
+  isStayShownInWindow,
+  stayInWindowBinds,
+} from './overstay-display.js';
 import { realPitrPort, RESTORE_ABORT_DELAY_MS, type PitrPort } from './pitr-port.js';
 import {
   type DomainEventMessage,
@@ -667,16 +673,6 @@ function isInclusiveTapeWindow(fromDate: string, toDate: string): boolean {
   if (fromDate > toDate) return false;
   const maxTo = enumerateFromDate(fromDate, 90)[89];
   return maxTo != null && toDate <= maxTo;
-}
-
-/** `departureDate` here is the display end (see `displayStayEnd`), not always the booked date. */
-function stayOverlapsWindow(
-  fromDate: string,
-  toDate: string,
-  arrivalDate: string,
-  departureDate: string,
-): boolean {
-  return arrivalDate <= toDate && departureDate > fromDate;
 }
 
 function oooOverlapsWindow(
@@ -9319,16 +9315,22 @@ export class PropertyDO extends DurableObject<PmsEnv> {
             const added = [...nightsToAdd].sort();
             const addStart = added[0]!;
             const addEnd = enumerateFromDate(added[added.length - 1]!, 2)[1]!;
+            // An overstay counts through the desk date (the stay the Room Plan draws), so a block
+            // can never overlap it. `overstayHoldSync` is not used: the guest is also in the room
+            // between midnight and the night audit.
+            const desk = this.deskDateBindsSync();
             const assigned = this.ctx.storage.sql
               .exec(
                 `SELECT reservation_id FROM reservation
                   WHERE room_id = ?
                     AND status IN ('pending', 'confirmed', 'checked_in')
                     AND arrival_date < ?
-                    AND departure_date > ?
+                    AND ${DISPLAY_STAY_END_SQL} > ?
                   LIMIT 1`,
                 input.roomId,
                 addEnd,
+                desk.deskDate,
+                desk.deskEnd,
                 addStart,
               )
               .toArray() as Array<{ reservation_id: string }>;
@@ -15621,12 +15623,8 @@ export class PropertyDO extends DurableObject<PmsEnv> {
                 )) AS invoiced
          FROM reservation
          WHERE status IN ('pending', 'confirmed', 'checked_in')
-           AND arrival_date <= ?
-           AND ${DISPLAY_STAY_END_SQL} > ?`,
-        toDate,
-        desk.deskDate,
-        desk.deskEnd,
-        fromDate,
+           AND ${STAY_IN_WINDOW_SQL}`,
+        ...stayInWindowBinds(fromDate, toDate, desk.deskDate, desk.deskEnd),
       )
       .toArray() as Array<Parameters<PropertyDO['mapFrontDeskListRow']>[0] & { invoiced: number }>;
     const toExclusive = enumerateFromDate(toDate, 2)[1]!;
@@ -16353,12 +16351,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
         continue;
       }
       const blockHit = delta.blocks?.some((b) =>
-        stayOverlapsWindow(
-          att.fromDate!,
-          att.toDate!,
-          b.arrivalDate,
-          displayStayEnd(b.status, b.departureDate, deskDate),
-        ),
+        isStayShownInWindow(b, att.fromDate!, att.toDate!, deskDate),
       );
       const oooHit = delta.ooo?.some((o) =>
         oooOverlapsWindow(att.fromDate!, att.toDate!, o.startDate, o.endDate),

@@ -642,6 +642,69 @@ describe('in-house room move', () => {
     expect(still.ok && still.reservation.status).toBe('confirmed');
   });
 
+  it('available rooms flag the room a guest is in now; the listed set is unchanged and a move into it is refused', async () => {
+    const hotel = await provisionHotel();
+    const today = addCalendarDays(hotel.arrival, 2);
+    const tomorrow = addCalendarDays(today, 1);
+    for (const [id, code] of [
+      ['rm_over', '101'],
+      ['rm_due', '102'],
+      ['rm_free', '103'],
+      ['rm_pre', '104'],
+      ['rm_mover', '105'],
+    ] as const) {
+      await postRoom(hotel.propertyId, id, code);
+    }
+    const g = await Promise.all(
+      ['b', 'c', 'd', 'e'].map((k) =>
+        createGuest(hotel.org, hotel.propertyId, `guest_${hotel.propertyId}_${k}`, `Guest ${k}`),
+      ),
+    );
+    await inHouse(hotel.propertyId, 'res_over', 'rm_over', hotel.arrival, addCalendarDays(hotel.arrival, 1), hotel.guestRef);
+    await inHouse(hotel.propertyId, 'res_due', 'rm_due', hotel.arrival, today, g[0]!.guestRef);
+    const stub = await inHouse(hotel.propertyId, 'res_mover', 'rm_mover', hotel.arrival, addCalendarDays(today, 3), g[1]!.guestRef);
+    await stub.setBusinessDateForTest(today);
+    await postReservation(hotel.propertyId, 'res_new', today, tomorrow, g[2]!.guestRef, 'confirmed');
+    // A later confirmed guest holds rm_pre only; it does not overlap tonight.
+    await postReservation(hotel.propertyId, 'res_later', addCalendarDays(today, 5), addCalendarDays(today, 6), g[3]!.guestRef, 'confirmed');
+    expect((await postAssign(hotel.propertyId, 'res_later', 'rm_pre', 'idem-pre-later')).status).toBe(200);
+
+    const list = async (from: string, to: string) => {
+      const res = await worker.fetch(
+        new Request(
+          `http://localhost/v1/properties/${encodeURIComponent(hotel.propertyId)}/front-desk/available-rooms?fromDate=${from}&toDate=${to}`,
+          { headers: { 'x-dev-actor': ACTOR } },
+        ),
+        env,
+      );
+      expect(res.status, await res.clone().text()).toBe(200);
+      return (await res.json()) as { rooms: Array<{ roomId: string; occupiedNow: boolean }> };
+    };
+    const tonight = await list(today, tomorrow);
+    const byId = Object.fromEntries(tonight.rooms.map((r) => [r.roomId, r.occupiedNow]));
+    expect(byId.rm_over).toBeUndefined();
+    expect(byId.rm_due).toBe(true);
+    expect(byId.rm_free).toBe(false);
+    expect(byId.rm_pre).toBe(false);
+    expect(JSON.stringify(tonight)).not.toMatch(/res_|guest_/);
+
+    // Future window: the in-house guest's room is listed and flagged for now, not for those dates.
+    const future = await list(addCalendarDays(today, 10), addCalendarDays(today, 11));
+    expect(future.rooms.find((r) => r.roomId === 'rm_mover')?.occupiedNow).toBe(true);
+    expect(future.rooms.find((r) => r.roomId === 'rm_pre')?.occupiedNow).toBe(false);
+
+    // Tonight's arrival can still be pre-assigned to the due-out room.
+    const pre = await postAssign(hotel.propertyId, 'res_new', 'rm_due', 'idem-pre-due');
+    expect(pre.status, await pre.clone().text()).toBe(200);
+
+    // An in-house move into the occupied room is refused; into a free room it works.
+    const refused = await postAssign(hotel.propertyId, 'res_mover', 'rm_due', 'idem-move-due', 'Test');
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toMatchObject({ ok: false, error: 'room_already_assigned' });
+    const moved = await postAssign(hotel.propertyId, 'res_mover', 'rm_free', 'idem-move-free', 'Test');
+    expect(moved.status, await moved.clone().text()).toBe(200);
+  });
+
   describe('move window between midnight and the night audit', () => {
     /** Calendar date is `arrival`; the business date is a day behind it (the audit has not run). */
     async function gapHotel() {

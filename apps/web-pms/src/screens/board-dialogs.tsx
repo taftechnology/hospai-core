@@ -162,7 +162,9 @@ export function AssignRoomDialog({
 /**
  * Move a checked-in guest to another same-type room (R1.19) through
  * `reservations.assign_room`. Candidates are clean or inspected and vacant
- * for the rest of the stay; the current room is excluded. A reason is required.
+ * for the rest of the stay; the current room is excluded, and so is a room
+ * another guest is still checked in to (a guest due out today), which the
+ * server would refuse. A reason is required.
  */
 export function MoveRoomDialog({
   row,
@@ -217,7 +219,10 @@ export function MoveRoomDialog({
     retry: false,
   });
   const rooms = (freeQ.data?.rooms ?? []).filter(
-    (r) => r.roomId !== fromRoom && (r.status === 'clean' || r.status === 'inspected'),
+    (r) =>
+      r.roomId !== fromRoom &&
+      !r.occupiedNow &&
+      (r.status === 'clean' || r.status === 'inspected'),
   );
   const chosen = roomId || rooms[0]?.roomId || '';
   const reasonTrimmed = reason.trim();

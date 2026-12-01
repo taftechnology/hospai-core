@@ -274,6 +274,7 @@ export function CheckInScreen() {
       void queryClient.invalidateQueries({ queryKey: ['board'] });
       void queryClient.invalidateQueries({ queryKey: ['front-desk-tape', tenant.propertyId] });
       void queryClient.invalidateQueries({ queryKey: ['front-desk-free', tenant.propertyId] });
+      void queryClient.invalidateQueries({ queryKey: ['front-desk-available', tenant.propertyId] });
     },
   });
 
@@ -306,6 +307,7 @@ export function CheckInScreen() {
       void queryClient.invalidateQueries({ queryKey: ['board'] });
       void queryClient.invalidateQueries({ queryKey: ['front-desk-tape', tenant.propertyId] });
       void queryClient.invalidateQueries({ queryKey: ['front-desk-free', tenant.propertyId] });
+      void queryClient.invalidateQueries({ queryKey: ['front-desk-available', tenant.propertyId] });
       // A foreign passport makes check-in create the booked guest's Form C row.
       invalidateFormC(queryClient, tenant.propertyId, reservationId);
     },

@@ -163,6 +163,13 @@ export function ReservationStayScreen() {
     ),
     retry: false,
   });
+  // Same rule as the server: a different room that is ready and has nobody checked in now.
+  const changeRoomChoices = (availableRoomsQ.data?.rooms ?? []).filter(
+    (room) =>
+      room.roomId !== res?.roomId &&
+      !room.occupiedNow &&
+      (room.status === 'clean' || room.status === 'inspected'),
+  );
   const propertyName = propertyQ.data?.property?.name;
   const guestState = guestRef ? guestsQ.data?.states[guestRef] : undefined;
   const preferences = useGuestPreferences(propertyId, guestRef, guestsQ.data, guestsQ.isFetched);
@@ -668,17 +675,11 @@ export function ReservationStayScreen() {
                   onChange={(e) => setChangeDraft({ ...changeDraft, roomId: e.target.value })}
                 >
                   <option value="">Select a room</option>
-                  {(availableRoomsQ.data?.rooms ?? [])
-                    .filter(
-                      (room) =>
-                        room.roomId !== res.roomId &&
-                        (room.status === 'clean' || room.status === 'inspected'),
-                    )
-                    .map((room) => (
-                      <option key={room.roomId} value={room.roomId}>
-                        {room.code}
-                      </option>
-                    ))}
+                  {changeRoomChoices.map((room) => (
+                    <option key={room.roomId} value={room.roomId}>
+                      {room.code}
+                    </option>
+                  ))}
                 </NativeSelect>
               }
             />
@@ -732,11 +733,6 @@ export function ReservationStayScreen() {
             }
           />
           {(() => {
-            const readyRooms = (availableRoomsQ.data?.rooms ?? []).filter(
-              (room) =>
-                room.roomId !== res.roomId &&
-                (room.status === 'clean' || room.status === 'inspected'),
-            );
             const preview = inHouseChangePreview(
               {
                 departureDate: res.departureDate,
@@ -748,7 +744,7 @@ export function ReservationStayScreen() {
               changeDraft,
               {
                 roomTypeName: roomTypes.find((t) => t.roomTypeId === changeDraft.roomTypeId)?.name,
-                roomCode: readyRooms.find((r) => r.roomId === changeDraft.roomId)?.code,
+                roomCode: changeRoomChoices.find((r) => r.roomId === changeDraft.roomId)?.code,
                 ratePlanName: plans.find((p) => p.ratePlanId === changeDraft.ratePlanId)?.name,
                 formatDate: date,
               },

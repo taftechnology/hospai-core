@@ -1478,6 +1478,7 @@ describe('FolioScreen wiring', () => {
       const keys = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]));
       expect(keys.some((k) => k.includes('"board"'))).toBe(true);
       expect(keys.some((k) => k.includes('"reservation"'))).toBe(true);
+      expect(keys).toContainEqual(JSON.stringify({ queryKey: ['front-desk-available', 'prop_demo'] }));
     });
   });
 
@@ -4496,6 +4497,7 @@ describe('FolioScreen wiring', () => {
     );
 
     const keys = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]));
+    expect(keys).toContainEqual(JSON.stringify({ queryKey: ['front-desk-available', 'prop_demo'] }));
     expect(keys).toContainEqual(
       JSON.stringify({ queryKey: ['folio', 'prop_demo', 'res_1'] }),
     );

@@ -2167,6 +2167,7 @@ export function FolioScreen() {
         void queryClient.invalidateQueries({ queryKey: ['board'] });
         void queryClient.invalidateQueries({ queryKey: ['front-desk-tape', propertyId] });
         void queryClient.invalidateQueries({ queryKey: ['front-desk-free', propertyId] });
+        void queryClient.invalidateQueries({ queryKey: ['front-desk-available', propertyId] });
       }
     },
   });
@@ -2741,6 +2742,7 @@ export function FolioScreen() {
       if (session.reopenStay) {
         void queryClient.invalidateQueries({ queryKey: ['board'] });
         void queryClient.invalidateQueries({ queryKey: ['front-desk-tape', propertyId] });
+        void queryClient.invalidateQueries({ queryKey: ['front-desk-available', propertyId] });
       }
       const notice = session.reopenStay
         ? 'Settlement cancelled. Stay reopened.'

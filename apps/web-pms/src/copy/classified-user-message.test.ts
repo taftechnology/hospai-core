@@ -67,6 +67,7 @@ describe('domain code messages', () => {
     ['use_early_depart', {}, /Early departure/],
     ['room_id_required', {}, /Pick a room of the new type/],
     ['room_move_reason_required', {}, /Give a reason for the room move/],
+    ['room_required', {}, /No room was assigned\. Pick a room that is vacant and ready/],
     ['room_not_ready', {}, /not ready yet — pick a clean or inspected room/],
     [
       'prepayment_required',

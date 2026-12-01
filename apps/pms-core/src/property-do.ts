@@ -12759,6 +12759,8 @@ export class PropertyDO extends DurableObject<PmsEnv> {
           undefined,
           desk,
         );
+        // A guest due out today is still in the room: pre-assignable, not a place to check in.
+        this.assertRoomVacantNowSync(candidate.room_id, reservation.reservation_id);
       } catch {
         continue;
       }
@@ -15767,6 +15769,8 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       code: string;
       status: string;
       floor: string | null;
+      /** Some guest is checked in to this room right now, whatever the requested dates. */
+      occupiedNow: boolean;
     }>;
   }> {
     this.assertRpcAvailable();
@@ -15774,7 +15778,11 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     const desk = this.deskDateBindsSync();
     const rows = this.ctx.storage.sql
       .exec(
-        `SELECT room_id, room_type_id, code, status, floor
+        `SELECT room_id, room_type_id, code, status, floor,
+                EXISTS (
+                  SELECT 1 FROM reservation occ
+                  WHERE occ.room_id = room.room_id AND occ.status = 'checked_in'
+                ) AS occupied_now
          FROM room
          WHERE (? IS NULL OR room_type_id = ?)
            AND archived_at IS NULL
@@ -15806,6 +15814,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       code: string;
       status: string;
       floor: string | null;
+      occupied_now: number;
     }>;
     return {
       ok: true,
@@ -15818,6 +15827,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
         code: r.code,
         status: r.status,
         floor: r.floor,
+        occupiedNow: Number(r.occupied_now) === 1,
       })),
     };
   }

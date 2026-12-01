@@ -459,6 +459,35 @@ describe('ReservationStayScreen', () => {
     });
   });
 
+  it('the Change stay room picker leaves out a room another guest is still in', async () => {
+    getMe.mockResolvedValue({
+      ok: true,
+      orgId: 'org_demo',
+      propertyId: 'prop_demo',
+      userId: 'user_x',
+      role: 'staff',
+      permissions: ['reservations:read', 'reservations:change_in_house'],
+      orgPermissions: [],
+    });
+    getAvailableRooms.mockResolvedValue({
+      ok: true,
+      fromDate: '2026-11-09',
+      toDate: '2026-11-14',
+      asOf: 1,
+      rooms: [
+        { roomId: 'rm_2', roomTypeId: 'rt2', code: '206', status: 'clean', floor: '2', occupiedNow: true },
+        { roomId: 'rm_3', roomTypeId: 'rt2', code: '207', status: 'clean', floor: '2', occupiedNow: false },
+      ],
+    });
+    getReservation.mockResolvedValue(stay('checked_in'));
+    renderStay();
+    await waitFor(() => expect(screen.getByTestId('stay-change-stay')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('stay-change-stay'));
+    fireEvent.change(screen.getByTestId('change-room-type'), { target: { value: 'rt2' } });
+    await waitFor(() => expect(screen.getByRole('option', { name: '207' })).toBeTruthy());
+    expect(screen.queryByRole('option', { name: '206' })).toBeNull();
+  });
+
   it('type-change room_already_assigned names the occupied room', async () => {
     getMe.mockResolvedValue({
       ok: true,

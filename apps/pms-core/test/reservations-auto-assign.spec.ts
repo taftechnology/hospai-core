@@ -300,4 +300,86 @@ describe('reservation check-in auto-assign', () => {
     );
     expect(overlap).toMatchObject({ ok: false, error: ROOM_ALREADY_ASSIGNED });
   });
+
+  describe('due-out guest still in the room', () => {
+    /** `due` checked in on `A`, leaves `A+1` and is still in the room; `today` is `A+1`. */
+    async function dueOutHotel(name: string, rooms: Array<[string, string]>) {
+      const { stub, guestRef } = await provisionedPropertyWithGuest(name);
+      const added = await addRoomType(stub, 'rt_king', 5);
+      const A = added.fromDate;
+      const today = addCalendarDays(A, 1);
+      for (const [id, code] of rooms) await createRoom(stub, id, code);
+      await bookConfirmed(stub, guestRef, 'res_due', A, today);
+      const assign = { reservationId: 'res_due', roomId: rooms[0]![0] };
+      expect(await stub.tryAssignRoom(TEST_OWNER_ACTOR, assign, await idemFor('as-due', assign))).toMatchObject({
+        ok: true,
+      });
+      expect(
+        await stub.tryCheckIn(TEST_OWNER_ACTOR, { reservationId: 'res_due' }, await idemFor('ci-due', { reservationId: 'res_due' })),
+      ).toMatchObject({ ok: true });
+      await stub.setBusinessDateForTest(today);
+      await bookConfirmed(stub, guestRef, 'res_new', today, addCalendarDays(today, 1));
+      return { stub, guestRef, today };
+    }
+
+    const checkInNew = async (stub: DurableObjectStub<PropertyDO>, key: string) =>
+      stub.tryCheckIn(TEST_OWNER_ACTOR, { reservationId: 'res_new' }, await idemFor(key, { reservationId: 'res_new' }));
+
+    it('9: lowest-code room holds a due-out guest; auto-assign picks the free higher-code room', async () => {
+      const { stub } = await dueOutHotel(`aa-9-${crypto.randomUUID()}`, [
+        ['rm_101', '101'],
+        ['rm_201', '201'],
+      ]);
+      expect(await checkInNew(stub, 'aa9')).toMatchObject({ ok: true });
+      const read = await stub.readReservation('res_new');
+      expect(read.ok && read.reservation.roomId).toBe('rm_201');
+      const audit = await stub.listAuditLog(TEST_OWNER_ACTOR, { reservationId: 'res_new' });
+      const rows = (audit as unknown as { ok: true; rows: Array<{ commandId: string; afterJson: unknown }> }).rows;
+      expect(rows.find((r) => r.commandId === 'reservations.check_in')?.afterJson).toMatchObject({
+        autoAssigned: true,
+        roomId: 'rm_201',
+      });
+      const due = await stub.readReservation('res_due');
+      expect(due.ok && due.reservation.status).toBe('checked_in');
+      expect(due.ok && due.reservation.roomId).toBe('rm_101');
+    });
+
+    it('10: due-out guest in the only room → ROOM_REQUIRED; works after they check out and the room is clean', async () => {
+      const { stub } = await dueOutHotel(`aa-10-${crypto.randomUUID()}`, [['rm_101', '101']]);
+      const eventsBefore = (await stub.listOutboxEventTypes()).filter((t) => t === 'reservation.room_assigned').length;
+      expect(await checkInNew(stub, 'aa10')).toMatchObject({ ok: false, error: ROOM_REQUIRED });
+      expect(await stub.getReservationStatus('res_new')).toBe('confirmed');
+      const read = await stub.readReservation('res_new');
+      expect(read.ok && read.reservation.roomId).toBeNull();
+      const eventsAfter = (await stub.listOutboxEventTypes()).filter((t) => t === 'reservation.room_assigned').length;
+      expect(eventsAfter).toBe(eventsBefore);
+
+      const inv = { reservationId: 'res_due', generatedBy: 'desk' as const };
+      expect(await stub.tryGenerateInvoice(TEST_OWNER_ACTOR, inv, await idemFor('inv-due', inv))).toMatchObject({ ok: true });
+      const out = await stub.tryCheckOut(TEST_OWNER_ACTOR, { reservationId: 'res_due' }, await idemFor('co-due', { reservationId: 'res_due' }));
+      expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+      const clean = { roomId: 'rm_101', status: 'clean', reason: 'Test' };
+      expect(await stub.tryUpdateRoomStatus(TEST_OWNER_ACTOR, clean, await idemFor('clean-aa10', clean))).toMatchObject({
+        ok: true,
+      });
+      expect(await checkInNew(stub, 'aa10b')).toMatchObject({ ok: true });
+      const after = await stub.readReservation('res_new');
+      expect(after.ok && after.reservation.roomId).toBe('rm_101');
+    });
+
+    it('11: arrival pre-assigned to the due-out room is refused, never swapped to the free room', async () => {
+      const { stub } = await dueOutHotel(`aa-11-${crypto.randomUUID()}`, [
+        ['rm_101', '101'],
+        ['rm_201', '201'],
+      ]);
+      const assign = { reservationId: 'res_new', roomId: 'rm_101' };
+      expect(await stub.tryAssignRoom(TEST_OWNER_ACTOR, assign, await idemFor('as-new', assign))).toMatchObject({
+        ok: true,
+      });
+      expect(await checkInNew(stub, 'aa11')).toMatchObject({ ok: false, error: ROOM_ALREADY_ASSIGNED });
+      const read = await stub.readReservation('res_new');
+      expect(read.ok && read.reservation.roomId).toBe('rm_101');
+      expect(await stub.getReservationStatus('res_new')).toBe('confirmed');
+    });
+  });
 });

@@ -87,6 +87,8 @@ const DOMAIN_CODE_MESSAGES: Record<string, (body: unknown, context: MessageConte
     return 'That room is already assigned — move the guest first or pick another room.';
   },
   room_move_reason_required: () => 'Give a reason for the room move.',
+  room_required: () =>
+    'No room was assigned. Pick a room that is vacant and ready, or free one up first.',
   room_not_ready: () => 'That room is not ready yet — pick a clean or inspected room.',
   prepayment_required: () =>
     'This hotel requires a card hold or payment before check-in. Authorize a card or take a payment on the folio.',

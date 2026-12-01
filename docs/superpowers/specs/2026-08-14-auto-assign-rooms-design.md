@@ -114,6 +114,7 @@ Add a private sync helper, e.g. `pickAutoAssignRoomSync(reservation, input)`, ca
 | Stay ∩ `room_ooo` | ~6205–6217, ~8198–8210 | skip |
 | Type mismatch vs `allocatedRoomTypeId` | ~6188 | skip |
 | Overlap / `ROOM_ALREADY_ASSIGNED` | ~6189–6204 | skip |
+| Another guest is `checked_in` in the room now, including one due out today (`assertRoomVacantNowSync`) | `tryCheckIn` vacancy guard | skip *(amended 2026-12-01)* |
 | `dirty` + `pms.reservations.check_in_cleanliness === 'strict'` + no `input.overrideCleanliness` | ~8214–8219 | skip |
 | `pms.housekeeping.require_inspection === true` + strict + `room.status === 'clean'` + no override | ~8221–8229 | skip |
 
@@ -141,7 +142,7 @@ Default remains **`true`**. Config **`false`** via `tryPutDomainConfig` → step
 | `canCheckIn` | **`!checkIn.isPending` only** — must **not** require `roomId` |
 | Check-in mutation | When blank, call `api.checkIn(…, opId, { … })` **without** `roomId` key (omit; do **not** send `""`) |
 | Copy | Replace “A room is required to check in.” with visible helper: **“Leave blank to auto-assign a vacant room of the booked type.”** |
-| `ROOM_REQUIRED` | Surfaces via existing classified error path / `classifiedUserMessage` — no new SPA branch required |
+| `ROOM_REQUIRED` | Surfaces via existing classified error path / `classifiedUserMessage` — no new SPA branch required. *(Amended 2026-12-01: it now has its own copy, "No room was assigned. Pick a room that is vacant and ready, or free one up first.", worded so it is also right when auto-assign is off.)* |
 
 **Assign room** button behaviour unchanged (still requires selected `roomId`).
 

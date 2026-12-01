@@ -582,6 +582,8 @@ export function createClient(opts: {
           code: string;
           status: string;
           floor: string | null;
+          /** A guest is checked in to this room now, whatever the dates asked for. */
+          occupiedNow: boolean;
         }>;
       };
     },

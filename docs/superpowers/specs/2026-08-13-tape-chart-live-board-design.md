@@ -286,9 +286,12 @@ Body:
     code: string;
     status: string;      // HK, informational
     floor: string | null;
+    occupiedNow: boolean; // added 2026-12-01
   }>;
 }
 ```
+
+*(Amended 2026-12-01: each room carries `occupiedNow`, true when some reservation with that `room_id` is `checked_in`, whatever its dates or the window asked for. It means "a guest is in the room now", the same test as `assertRoomVacantNowSync` with no self-exclusion. The listed set is unchanged: a room whose guest is due out today is still listed, so tonight's arrival can be pre-assigned to it. Check-in and an in-house move into such a room are refused, so the in-house move and change-stay pickers leave out `occupiedNow` rooms; the Assign room dialog and the booking wizard keep them. No guest or reservation id is in the body.)*
 
 Order by `code`. Empty → `{ rooms: [] }` 200.
 

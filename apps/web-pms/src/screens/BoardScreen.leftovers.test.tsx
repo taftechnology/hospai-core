@@ -498,6 +498,64 @@ describe('BoardScreen R1.3 leftovers', () => {
     );
   });
 
+  it('Move omits a room another guest is still in', async () => {
+    getAvailableRooms.mockResolvedValue({
+      ok: true,
+      fromDate: '2026-10-28',
+      toDate: '2026-10-30',
+      asOf: 1,
+      rooms: [
+        { roomId: 'rm_103', roomTypeId: 'rt_king', code: '103', status: 'clean', floor: '1', occupiedNow: true },
+        { roomId: 'rm_105', roomTypeId: 'rt_king', code: '105', status: 'clean', floor: '1', occupiedNow: false },
+      ],
+    });
+    renderBoard('in-house', '');
+    await waitFor(() => expect(screen.getByText('Meera Iyer')).toBeInTheDocument());
+    fireEvent.click(within(rowFor('Meera Iyer')).getByRole('button', { name: 'Move room' }));
+    const dialog = await screen.findByRole('dialog', { name: /Move room/ });
+    const select = await within(dialog).findByLabelText('Room');
+    expect(within(select).getByRole('option', { name: '105 · Clean' })).toBeInTheDocument();
+    expect(within(select).queryByRole('option', { name: /103/ })).toBeNull();
+  });
+
+  it('Move shows the empty state when the only clean room has a guest in it', async () => {
+    getAvailableRooms.mockResolvedValue({
+      ok: true,
+      fromDate: '2026-10-28',
+      toDate: '2026-10-30',
+      asOf: 1,
+      rooms: [
+        { roomId: 'rm_103', roomTypeId: 'rt_king', code: '103', status: 'clean', floor: '1', occupiedNow: true },
+      ],
+    });
+    renderBoard('in-house', '');
+    await waitFor(() => expect(screen.getByText('Meera Iyer')).toBeInTheDocument());
+    fireEvent.click(within(rowFor('Meera Iyer')).getByRole('button', { name: 'Move room' }));
+    const dialog = await screen.findByRole('dialog', { name: /Move room/ });
+    expect(
+      await within(dialog).findByText('No clean, vacant King room for the rest of the stay.'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Move' })).toBeDisabled();
+  });
+
+  it('Assign still offers a room whose guest is due out, so tonight\'s arrival can be pre-assigned', async () => {
+    getAvailableRooms.mockResolvedValue({
+      ok: true,
+      fromDate: '2026-10-28',
+      toDate: '2026-10-30',
+      asOf: 1,
+      rooms: [
+        { roomId: 'rm_103', roomTypeId: 'rt_king', code: '103', status: 'clean', floor: '1', occupiedNow: true },
+      ],
+    });
+    renderBoard('arrivals');
+    await waitFor(() => expect(screen.getByText('Asha Rao')).toBeInTheDocument());
+    fireEvent.click(within(rowFor('Asha Rao')).getByRole('button', { name: 'Assign room' }));
+    const dialog = await screen.findByRole('dialog', { name: /Assign room/ });
+    const select = await within(dialog).findByLabelText('Room');
+    expect(within(select).getByRole('option', { name: /103/ })).toBeInTheDocument();
+  });
+
   it('says when no clean vacant room of the type remains', async () => {
     getAvailableRooms.mockResolvedValue({
       ok: true,

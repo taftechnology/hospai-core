@@ -48,7 +48,7 @@ The fingerprint is `{commandId, payload}` over the exact object sent to the DO. 
   - It opens a `Dialog` with:
     - the departure date, minimum today's departure;
     - the room type;
-    - when the type differs, a **Room** select listing free rooms of that type from `get_front_desk_available_rooms` for `[businessDate, departure')`;
+    - when the type differs, a **Room** select listing free rooms of that type from `get_front_desk_available_rooms` for `[businessDate, departure')` *(amended 2026-12-01: it leaves out a room with `occupiedNow: true`, such as one whose guest is due out today, because `tryChangeInHouseStay` refuses it as `room_already_assigned`)*;
     - the rate plan;
     - adults and children;
     - a required **Reason**.

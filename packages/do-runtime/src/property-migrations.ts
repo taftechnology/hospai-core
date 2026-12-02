@@ -1,4 +1,4 @@
-/** Historical Phase 0 freeze-gate statements; PROPERTY_SCHEMA_HEAD = 58. */
+/** Historical Phase 0 freeze-gate statements; PROPERTY_SCHEMA_HEAD = 59. */
 
 export const TYPE_WIDE_RATE_PLAN = '*';
 
@@ -2259,6 +2259,18 @@ export const ACCOUNTING_JOURNAL_V58_STATEMENTS: string[] = [
 
 export const ACCOUNTING_JOURNAL_V58_SQL = ACCOUNTING_JOURNAL_V58_STATEMENTS.join(';\n\n') + ';\n';
 
+/**
+ * v59 — scaling audit G4 (2026-12-02). Housekeeping reads filter `housekeeping_assignment` by
+ * `business_date` (assignments, priorities, workload range); the only index led with `room_id`.
+ */
+export const HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS: string[] = [
+  `CREATE INDEX housekeeping_assignment_by_date
+  ON housekeeping_assignment (business_date, assignee_ref)`,
+];
+
+export const HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL =
+  HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS.join(';\n\n') + ';\n';
+
 export const PROPERTY_MIGRATIONS = [
   {
     version: 1,
@@ -2549,5 +2561,10 @@ export const PROPERTY_MIGRATIONS = [
     version: 58,
     name: 'accounting_journal',
     statements: ACCOUNTING_JOURNAL_V58_STATEMENTS,
+  },
+  {
+    version: 59,
+    name: 'housekeeping_assignment_by_date',
+    statements: HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS,
   },
 ] as const;

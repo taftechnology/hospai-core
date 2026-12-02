@@ -53,6 +53,8 @@ Same ground rules as the 2026-09-04 brief, plus:
 
 ### P0. `ensurePlatformSchema` runs ~140 sequential D1 statements on every cold isolate
 
+**Status: fixed in `779e8c7`.** The routine first checks `d1_migrations` for `PLATFORM_D1_MIGRATION_HEAD` and returns after that one statement when it is there; `check:ddl` fails when the constant is not the newest file in `migrations/d1-platform`. Staging had all 11 files recorded on 2026-12-02. Characterization spec: `apps/pms-core/test/platform-schema-fast-path.spec.ts` (144 statements before, 1 after). Not yet re-timed on staging.
+
 **Site:** `apps/pms-core/src/registry.ts:24`. Called from 21 places in `registry.ts` (first at `:87`, inside `assertTenantActive`) and from `ops-platform.ts`, `ops-health-sweep.ts`, `ops-copy.ts`, `ops-restore.ts`, `purge-certificate.ts`, `user-org-index.ts`.
 
 The memo `schemaReady` is per isolate. Each new isolate runs 126 `PLATFORM_ALL_STATEMENTS`, two `PRAGMA table_info` checks, 11 purge statements and one `sqlite_master` read, one `await` at a time. At ~50–75 ms per D1 round trip that is **~7–10 s** before the first request in that isolate is answered. This is what made the staging smoke test slow (every step after a deploy lands on fresh isolates), and real users see it after every deploy and whenever Cloudflare starts a new isolate.
@@ -134,10 +136,20 @@ Existing indexes were checked against the migrations at `fc9a5d2`. The fix must 
 | `reservation` (Property) | `checked_out_business_date = ?` | `(checked_out_business_date)` | Departures, reports |
 | `reservation` (Property) | `arrival_date <= ? AND departure_date > ?` (Room Plan, room picker, Dashboard) | The single-column `reservation_arrival_idx` matches every past stay for `<=`; needs a composite or status-filtered shape chosen from the query plan | Every desk screen load |
 | `audit_log` (Property) | lookups by `command_id` | `(command_id)` | Audit views |
-| `housekeeping_assignment` (Property) | `WHERE business_date = ?` | `(business_date)` | Housekeeping board |
+| `housekeeping_assignment` (Property) | `WHERE business_date = ?` (`read-assignments.ts`, `read-priorities.ts`), date range + `GROUP BY assignee_ref` (`read-workload.ts`) | `(business_date, assignee_ref)` — only index is UNIQUE `(room_id, business_date)` | Housekeeping board, workload |
 | `payment` (Property) | `WHERE shift_id = ?` | `(shift_id)` | Shift close, cashier |
-| `guest_blind_index` (Org) | by `guest_id` | `(guest_id)` | Every guest list/search |
-| `guest` (Org) | `ORDER BY created_at` | `(created_at)` | Guest directory |
+| `guest_blind_index` (Org) | `DELETE … WHERE guest_id = ?` (`org-do.ts:574`, `:586`), `COUNT(*) … WHERE guest_id = ?` (`:858`) | `(guest_id)` — PK is `(kind, index_hash, guest_id)` | Every guest save and erase |
+
+**Researched 2026-12-02** (SQLite 3.44 `EXPLAIN QUERY PLAN` on the real DDL, then timed on seeded data: a 200-room hotel with 3 years of assignments, an org with 100,000 guests × 6 blind-index rows):
+
+| Query | Before | With index |
+|---|---|---|
+| Housekeeping by date / week workload | `SCAN`, ~7 ms | `SEARCH … housekeeping_assignment_by_date (business_date, assignee_ref)`, ~0.1 ms |
+| Blind-index delete / count by guest | `SCAN`, ~18 ms | `SEARCH … guest_blind_index_by_guest (guest_id)`, < 0.1 ms |
+| `ensureGuestBlindIndex('missing')` | `SCAN guest` + full `SCAN guest_blind_index`, ~168 ms | still a scan (covering index), ~57 ms — needs the code change below, not an index |
+| Guest list (`ORDER BY g.created_at`) | drives from `guest_property_by_property`, temp B-tree sort of that property's guests | an index on `guest (created_at, guest_id)` is **not used** by the planner — do not add it |
+
+Those two indexes are the first G4 change (PropertyDO v59, OrgDO v16). The other rows of the table above remain open. The existing `guest_blind_index_lookup (kind, index_hash)` duplicates the PK prefix; leave it unless a later change measures the write cost.
 
 Also in OrgDO: `ensureGuestBlindIndex('missing')` (`org-do.ts:662`, called at `:3392` and `:3470`) scans every guest on **every** guest list and search to find rows without a blind index. Make it a one-off backfill (or track a high-water mark) instead of a per-request scan.
 

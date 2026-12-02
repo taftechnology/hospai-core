@@ -122,6 +122,7 @@ if (process.argv.includes('--self-test')) {
   let MANAGER_REPORT_V56_SQL;
   let FORM_C_V57_SQL;
   let ACCOUNTING_JOURNAL_V58_SQL;
+  let HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL;
   let ORG_SPINE_SQL;
   let ORG_GUEST_PII_SQL;
   let ORG_ALARM_SCHEDULE_SQL;
@@ -137,6 +138,7 @@ if (process.argv.includes('--self-test')) {
   let ORG_INVOICE_BUYER_SNAPSHOT_V13_SQL;
   let ORG_FORM_C_V14_SQL;
   let ORG_HEAD_OFFICE_V15_SQL;
+  let GUEST_BLIND_INDEX_BY_GUEST_V16_SQL;
   let PLATFORM_REGISTRY_SQL;
   let PLATFORM_ENTITLEMENT_SQL;
   let PLATFORM_SUBSCRIPTION_INVARIANT_SQL;
@@ -208,6 +210,7 @@ if (process.argv.includes('--self-test')) {
       MANAGER_REPORT_V56_SQL,
       FORM_C_V57_SQL,
       ACCOUNTING_JOURNAL_V58_SQL,
+      HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL,
       ORG_SPINE_SQL,
       ORG_GUEST_PII_SQL,
       ORG_ALARM_SCHEDULE_SQL,
@@ -223,6 +226,7 @@ if (process.argv.includes('--self-test')) {
       ORG_INVOICE_BUYER_SNAPSHOT_V13_SQL,
       ORG_FORM_C_V14_SQL,
       ORG_HEAD_OFFICE_V15_SQL,
+      GUEST_BLIND_INDEX_BY_GUEST_V16_SQL,
       PLATFORM_REGISTRY_SQL,
       PLATFORM_ENTITLEMENT_SQL,
       PLATFORM_SUBSCRIPTION_INVARIANT_SQL,
@@ -783,6 +787,15 @@ const doPropertyTargets = [
 `,
     sql: ACCOUNTING_JOURNAL_V58_SQL,
   },
+  {
+    path: join(root, 'migrations/do-property/0059_housekeeping_assignment_by_date.sql'),
+    header: `-- PropertyDO housekeeping_assignment date index (scaling audit G4) — generated from @hospai/do-runtime
+-- DO NOT EDIT BY HAND. Edit packages/do-runtime/src/property-migrations.ts
+-- Regenerate: pnpm generate:ddl
+
+`,
+    sql: HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL,
+  },
 ];
 
 const targets = [
@@ -921,6 +934,15 @@ const targets = [
 
 `,
     sql: ORG_HEAD_OFFICE_V15_SQL,
+  },
+  {
+    path: join(root, 'migrations/do-org/0016_guest_blind_index_by_guest.sql'),
+    header: `-- OrgDO guest_blind_index guest_id index (scaling audit G4) — generated from @hospai/do-runtime
+-- DO NOT EDIT BY HAND. Edit packages/do-runtime/src/org-migrations.ts
+-- Regenerate: pnpm generate:ddl
+
+`,
+    sql: GUEST_BLIND_INDEX_BY_GUEST_V16_SQL,
   },
   {
     path: join(root, 'migrations/d1-platform/0001_tenant_registry.sql'),

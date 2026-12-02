@@ -320,17 +320,17 @@ class MemorySql implements SqlStorageLike {
 }
 
 describe('migrateSql', () => {
-  it('applies property migrations through version 58', () => {
+  it('applies property migrations through version 59', () => {
     const sql = new MemorySql();
     const v1 = migrateSql(sql, [...PROPERTY_MIGRATIONS]);
-    expect(v1).toBe(58);
+    expect(v1).toBe(59);
     const v2 = migrateSql(sql, [...PROPERTY_MIGRATIONS]);
-    expect(v2).toBe(58);
-    expect(sql.schemaVersion).toHaveLength(58);
+    expect(v2).toBe(59);
+    expect(sql.schemaVersion).toHaveLength(59);
     expect(sql.schemaVersion.map((r) => r.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
       26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
-      49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+      49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
     ]);
     expect(sql.tables.size).toBeGreaterThanOrEqual(14);
   });
@@ -769,9 +769,9 @@ describe('freeze DDL single source', () => {
 
   it('applies org spine migrations', () => {
     const sql = new MemorySql();
-    expect(migrateSql(sql, [...ORG_MIGRATIONS])).toBe(15);
-    expect(sql.schemaVersion).toHaveLength(15);
-    expect(sql.schemaVersion.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(migrateSql(sql, [...ORG_MIGRATIONS])).toBe(16);
+    expect(sql.schemaVersion).toHaveLength(16);
+    expect(sql.schemaVersion.map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
     expect(sql.tables.size).toBeGreaterThanOrEqual(8);
   });
 });
@@ -939,7 +939,7 @@ describe('housekeeping depth C v55', () => {
        VALUES ('m1', 'i1', 'receive', 7, 7, 'first', 'usr_a', '2026-11-20', 2)`,
     );
     const head = migrateSql(sql, [...PROPERTY_MIGRATIONS]);
-    expect(head).toBe(58);
+    expect(head).toBe(59);
     const items = sql.exec(`SELECT item_id, name, category, on_hand, archived_at FROM housekeeping_inventory_item ORDER BY item_id`).toArray();
     expect(items).toEqual([
       { item_id: 'i1', name: 'Bath towel', category: 'towels', on_hand: 7, archived_at: null },
@@ -995,7 +995,7 @@ describe('manager report v56', () => {
         return { toArray: () => rows };
       },
     };
-    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(58);
+    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(59);
     const insert = `INSERT INTO night_audit_day_stats (business_date, currency, physical, blocked, sold, no_show_nights, arrivals, departures, no_shows, cancellations, in_house_adults, in_house_children, room_revenue_minor, fnb_revenue_minor, other_revenue_minor, tax_minor, pay_card_minor, pay_cash_minor, pay_upi_minor, pay_other_minor, recorded_at) VALUES (?, 'USD', 5, 0, 1, 0, 0, 0, 0, 0, 1, 0, 10000, 0, 0, 0, 0, 0, 0, 0, 1)`;
     sql.exec(insert, '2026-11-20');
     expect(() => sql.exec(insert, '2026-11-20')).toThrow();
@@ -1022,7 +1022,7 @@ describe('form c v57 and org v14', () => {
         return { toArray: () => rows };
       },
     };
-    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(58);
+    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(59);
     const ins = `INSERT INTO form_c_record (id, reservation_id, kind, status, deadline_at, created_at, created_by) VALUES (?, 'r1', ?, ?, 1, 1, 'u')`;
     sql.exec(ins, 'a', 'BOOKED_GUEST', 'TO_FILE');
     expect(() => sql.exec(ins, 'b', 'BOOKED_GUEST', 'TO_FILE')).toThrow();
@@ -1069,7 +1069,7 @@ describe('accounting journal v58', () => {
         return { toArray: () => rows };
       },
     };
-    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(58);
+    expect(migrateSql(sql, [...PROPERTY_MIGRATIONS])).toBe(59);
     const line = `INSERT INTO night_audit_journal_line (business_date, account_key, debit_minor, credit_minor) VALUES (?, ?, ?, ?)`;
     sql.exec(line, '2026-11-22', 'GUEST_LEDGER', 100, 0);
     expect(() => sql.exec(line, '2026-11-22', 'GUEST_LEDGER', 100, 0)).toThrow();
@@ -1084,10 +1084,23 @@ describe('accounting journal v58', () => {
   });
 });
 
+describe('scaling audit G4 indexes (v59 property, v16 org)', () => {
+  it('adds a housekeeping_assignment date index and a guest_blind_index guest index', () => {
+    const v59 = PROPERTY_MIGRATIONS.find((m) => m.version === 59);
+    expect(v59?.name).toBe('housekeeping_assignment_by_date');
+    expect((v59?.statements ?? []).join('\n')).toContain(
+      'CREATE INDEX housekeeping_assignment_by_date',
+    );
+    const v16 = ORG_MIGRATIONS.find((m) => m.version === 16);
+    expect(v16?.name).toBe('0016_guest_blind_index_by_guest');
+    expect((v16?.statements ?? []).join('\n')).toContain('CREATE INDEX guest_blind_index_by_guest');
+  });
+});
+
 describe('schema head constants', () => {
   it('match current migration array tails', () => {
-    expect(PROPERTY_SCHEMA_HEAD).toBe(58);
-    expect(ORG_SCHEMA_HEAD).toBe(15);
+    expect(PROPERTY_SCHEMA_HEAD).toBe(59);
+    expect(ORG_SCHEMA_HEAD).toBe(16);
     expect(ORG_ENTITLEMENT_SCHEMA_HEAD).toBe(2);
   });
 

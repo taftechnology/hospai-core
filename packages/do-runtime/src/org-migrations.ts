@@ -413,6 +413,18 @@ export const ORG_HEAD_OFFICE_V15_STATEMENTS = [
 
 export const ORG_HEAD_OFFICE_V15_SQL = ORG_HEAD_OFFICE_V15_STATEMENTS.join(';\n\n') + ';\n';
 
+/**
+ * v16 — scaling audit G4 (2026-12-02). Guest create/update/erase delete and count blind-index rows
+ * by `guest_id`; the primary key leads with (kind, index_hash), so those were full scans.
+ */
+export const GUEST_BLIND_INDEX_BY_GUEST_V16_STATEMENTS = [
+  `CREATE INDEX guest_blind_index_by_guest
+  ON guest_blind_index (guest_id)`,
+] as const;
+
+export const GUEST_BLIND_INDEX_BY_GUEST_V16_SQL =
+  GUEST_BLIND_INDEX_BY_GUEST_V16_STATEMENTS.join(';\n\n') + ';\n';
+
 export const ORG_MIGRATIONS = [
   {
     version: 1,
@@ -488,5 +500,10 @@ export const ORG_MIGRATIONS = [
     version: 15,
     name: '0015_head_office_row',
     statements: ORG_HEAD_OFFICE_V15_STATEMENTS,
+  },
+  {
+    version: 16,
+    name: '0016_guest_blind_index_by_guest',
+    statements: GUEST_BLIND_INDEX_BY_GUEST_V16_STATEMENTS,
   },
 ] as const;

@@ -2,6 +2,7 @@ import type { PlanCode, PropertyRecord } from '@hospai/contracts';
 import { validateTenantId } from '@hospai/contracts';
 import {
   PLATFORM_ALL_STATEMENTS,
+  PLATFORM_D1_MIGRATION_HEAD,
   PLATFORM_ORG_SUSPENDED_STATEMENTS,
   PLATFORM_PURGE_ALTERS,
   PLATFORM_PURGE_STATEMENTS,
@@ -18,12 +19,26 @@ async function tableHasColumn(db: D1Database, table: string, column: string): Pr
 
 /**
  * Apply Platform D1 registry DDL via discrete statements (safe for triggers).
- * Call from write paths / test setup only — not on every read.
  * Order: base schema → purge ALTERs (PRAGMA-gated) → purge tables/triggers.
+ *
+ * Fast path: deployed environments apply the same DDL as D1 migrations before the Worker deploys
+ * (`wrangler d1 migrations apply`), and Wrangler records each applied file in `d1_migrations`. If the
+ * newest file (`PLATFORM_D1_MIGRATION_HEAD`) is recorded, the schema is current and a cold isolate
+ * spends one D1 round trip instead of ~140. Tests and local `wrangler dev` do not apply migrations,
+ * so the table is missing or lacks the head row there and the full routine runs as before.
  */
 export async function ensurePlatformSchema(db: D1Database): Promise<void> {
   if (!schemaReady) {
     schemaReady = (async () => {
+      try {
+        const head = await db
+          .prepare('SELECT 1 AS ok FROM d1_migrations WHERE name = ?')
+          .bind(PLATFORM_D1_MIGRATION_HEAD)
+          .first<{ ok: number }>();
+        if (head) return;
+      } catch {
+        // No d1_migrations table (tests, local dev): fall through to the full routine.
+      }
       for (const stmt of PLATFORM_ALL_STATEMENTS) {
         await db.prepare(stmt).run();
       }

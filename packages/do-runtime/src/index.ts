@@ -242,6 +242,7 @@ export {
   PLATFORM_ALL_STATEMENTS,
   PLATFORM_ALL_SQL,
   PLATFORM_SEED_FEATURE_KEYS,
+  PLATFORM_D1_MIGRATION_HEAD,
 } from './platform-migrations.js';
 
 export {

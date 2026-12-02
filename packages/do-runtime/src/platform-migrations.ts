@@ -719,3 +719,10 @@ export const PLATFORM_PURGE_SQL =
   [...PLATFORM_PURGE_ALTERS.map((a) => a.sql), ...PLATFORM_PURGE_STATEMENTS].join(';\n\n') + ';\n';
 
 export const PLATFORM_ALL_SQL = PLATFORM_ALL_STATEMENTS.join(';\n\n') + ';\n';
+
+/**
+ * Name of the newest file in `migrations/d1-platform`, as Wrangler records it in `d1_migrations`.
+ * `ensurePlatformSchema` treats a row with this name as "schema is current". Bump it with every
+ * new Platform D1 migration file; `pnpm check:ddl` fails when it is not the newest file name.
+ */
+export const PLATFORM_D1_MIGRATION_HEAD = '0011_property_restore.sql';

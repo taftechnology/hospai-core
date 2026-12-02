@@ -6,7 +6,7 @@
  *   node scripts/property-ddl.mjs --check
  *   node scripts/property-ddl.mjs --self-test
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +16,15 @@ const modPath = join(root, 'packages/do-runtime/dist/index.js');
 export function compareDdl(generated, committed) {
   if (committed == null) return { ok: false, reason: 'missing' };
   if (committed !== generated) return { ok: false, reason: 'drift' };
+  return { ok: true };
+}
+
+/** The recorded head must be the lexicographically last *.sql name in the migrations folder. */
+export function checkMigrationHead(head, fileNames) {
+  const sorted = fileNames.filter((n) => n.endsWith('.sql')).sort();
+  const newest = sorted[sorted.length - 1];
+  if (newest === undefined) return { ok: false, reason: 'no_migrations' };
+  if (head !== newest) return { ok: false, reason: 'head_mismatch', newest };
   return { ok: true };
 }
 
@@ -34,6 +43,16 @@ function selfTest() {
   const d3 = compareDdl(gen, null);
   if (d3.ok || d3.reason !== 'missing') {
     console.error('self-test D3 missing should fail', d3);
+    failed = true;
+  }
+  const names = ['0001_a.sql', '0002_b.sql'];
+  if (!checkMigrationHead('0002_b.sql', names).ok) {
+    console.error('self-test D4 matching head should pass');
+    failed = true;
+  }
+  const d5 = checkMigrationHead('0001_a.sql', names);
+  if (d5.ok || d5.reason !== 'head_mismatch') {
+    console.error('self-test D5 mismatched head should fail', d5);
     failed = true;
   }
   if (failed) process.exit(1);
@@ -129,6 +148,7 @@ if (process.argv.includes('--self-test')) {
   let PLATFORM_OPERATOR_SQL;
   let PLATFORM_OPS_COPY_SQL;
   let PLATFORM_PROPERTY_RESTORE_SQL;
+  let PLATFORM_D1_MIGRATION_HEAD;
   try {
     ({
       FREEZE_GATE_SQL,
@@ -214,6 +234,7 @@ if (process.argv.includes('--self-test')) {
       PLATFORM_OPERATOR_SQL,
       PLATFORM_OPS_COPY_SQL,
       PLATFORM_PROPERTY_RESTORE_SQL,
+      PLATFORM_D1_MIGRATION_HEAD,
     } = await import(modPath));
   } catch (e) {
     console.error(
@@ -1033,6 +1054,21 @@ for (const t of targets) {
     } else {
       console.log(`OK ${t.path}`);
     }
+  }
+}
+
+if (mode === 'check') {
+  const head = checkMigrationHead(
+    PLATFORM_D1_MIGRATION_HEAD,
+    readdirSync(join(root, 'migrations/d1-platform')),
+  );
+  if (!head.ok) {
+    console.error(
+      `PLATFORM_D1_MIGRATION_HEAD (${PLATFORM_D1_MIGRATION_HEAD}) is not the newest file in migrations/d1-platform (${head.newest ?? 'none'}): ${head.reason}`,
+    );
+    failed = true;
+  } else {
+    console.log(`OK PLATFORM_D1_MIGRATION_HEAD ${PLATFORM_D1_MIGRATION_HEAD}`);
   }
 }
 

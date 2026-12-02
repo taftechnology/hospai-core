@@ -8,6 +8,7 @@
 |---|---|
 | [AGENTS.md](../AGENTS.md) | How to write code (tenancy, money, HTTP, SPA, tests). **Mandatory on every slice.** |
 | [docs/audit/2026-09-04-full-codebase-audit.md](audit/2026-09-04-full-codebase-audit.md) | Track 0 implementation contract (S1, L1, …). |
+| [docs/audit/2026-12-02-scaling-audit.md](audit/2026-12-02-scaling-audit.md) | Scaling findings (P0, G1–G4, O1–O2, J1–J4) and their order. Not yet scheduled as slices. |
 | [ARCHITECTURE.md](../ARCHITECTURE.md) | Storage, phases, §16 prototype rules. |
 | [DEMO-READY.md](../DEMO-READY.md) | Investor 8-minute bar — **already closed**. Do not reopen P0. |
 | Prototype | Sibling repo `hospai-pms-prototype` (interaction spec). Copy **what it does**, never its reducer, floats, or Tailwind. |

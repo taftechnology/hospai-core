@@ -1,0 +1,195 @@
+# Scaling audit — growth in hotels, orgs, and history
+
+**Date:** 2026-12-02
+**HEAD:** `fc9a5d2` (`main`)
+**Question:** does the platform hold up as the number of hotels grows, as one org (chain) grows, and as each hotel's own history grows?
+**Method:** code reading across `apps/pms-core`, `packages/do-runtime`, `packages/tenant-router`, and the staging deploy logs, checked against Cloudflare's published limits (D1, Durable Objects, Workers). **Nothing was load-tested.** Every "breaks at" figure below is an estimate and is labelled as one. Line numbers are as of `fc9a5d2`; re-read the site before editing.
+
+**Verdict.** One PropertyDO per hotel and one OrgDO per org scales out well: a new customer does not slow down an existing one. It is **not** sustainable as written, for four reasons, in this order:
+
+1. **A hotel's own history grows without bound**, and the night audit and cashier reports read all of it. A busy hotel hits this inside its first year.
+2. **Every request makes uncached reads against one shared D1** in WNAM. This costs latency from India on day one and caps platform throughput later.
+3. **Every hotel in a chain funnels through one OrgDO.**
+4. **Platform-wide jobs run in one invocation or all at the same minute.**
+
+Relationship to other documents:
+
+- [`2026-09-04-full-codebase-audit.md`](2026-09-04-full-codebase-audit.md) stays the Track 0 defect contract. This file does not reopen anything in it.
+- `ARCHITECTURE.md` §2 limits (lines ~218–240) and the sizing note (lines ~337–347, "low hundreds of MB/year", archival "planned, not implemented") are **too optimistic**; see G3. Correct that note in the change that lands G3, not before.
+- `ARCHITECTURE.md` §4.3 already plans a KV projection of permissions and registry. It exists today only for entitlements and kill switches. P1 and O1 below are where that plan becomes due.
+
+---
+
+## How to work this document
+
+Same ground rules as the 2026-09-04 brief, plus:
+
+1. **One item per change-set, in the order of the table below.** The roadmap queue stays serial.
+2. **A failing test first.** Each G item gets a spec that seeds a large history (thousands of folio lines, acked outbox rows, idempotency rows) and fails on `fc9a5d2` — on row counts read, on memory, or on `EXPLAIN QUERY PLAN` showing a `SCAN`. That spec is also how the estimates here get replaced by measured numbers.
+3. **Migrations update the pins in the same commit** (`PROPERTY_SCHEMA_HEAD`, `ORG_SCHEMA_HEAD`; AGENTS.md "Catalog and schema pins").
+4. **Do not change behaviour while fixing scale.** Reports must return the same figures. The night audit must produce the same postings and exceptions.
+5. Items marked **needs a spec** have an open product or security call. Write the spec under `docs/superpowers/specs/` before code.
+
+### Order
+
+| # | Item | When | Needs a spec? |
+|---|---|---|---|
+| 1 | P0 — platform schema routine on every cold isolate | Before the first real hotel | No |
+| 2 | G1 — night audit loads the whole ledger, twice | Before the first real hotel | No |
+| 3 | G2 — cashier reports load the whole ledger | Before the first real hotel | No |
+| 4 | G4 — missing indexes (one PropertyDO + one OrgDO migration) | Before the first real hotel | No |
+| 5 | G3 — no retention on idempotency, outbox, audit log | Before the first real hotel (idempotency + outbox); audit log later | Audit-log part: yes |
+| 6 | P1 — uncached registry reads per request | Before Indian hotels or chains go live | **Yes** (suspension latency) |
+| 7 | P2 — D1 read replication | With P1 | No |
+| 8 | O2 — OrgDO has no location hint | Before chains go live | No |
+| 9 | J1 — night audit starts at the same minute everywhere | Before ~100 hotels in one time zone | No |
+| 10 | O1 — OrgDO on every request (`assertPermission`) | At hundreds of hotels per org | **Yes** (§4.3 projection) |
+| 11 | J2 / J3 — health sweep and erasure fan-out | At hundreds of hotels | No |
+| 12 | G3b — archive audit log and old folio history to R2 | Before any hotel nears ~5 GB | **Yes** |
+
+---
+
+## P — shared request path
+
+### P0. `ensurePlatformSchema` runs ~140 sequential D1 statements on every cold isolate
+
+**Site:** `apps/pms-core/src/registry.ts:24`. Called from 21 places in `registry.ts` (first at `:87`, inside `assertTenantActive`) and from `ops-platform.ts`, `ops-health-sweep.ts`, `ops-copy.ts`, `ops-restore.ts`, `purge-certificate.ts`, `user-org-index.ts`.
+
+The memo `schemaReady` is per isolate. Each new isolate runs 126 `PLATFORM_ALL_STATEMENTS`, two `PRAGMA table_info` checks, 11 purge statements and one `sqlite_master` read, one `await` at a time. At ~50–75 ms per D1 round trip that is **~7–10 s** before the first request in that isolate is answered. This is what made the staging smoke test slow (every step after a deploy lands on fresh isolates), and real users see it after every deploy and whenever Cloudflare starts a new isolate.
+
+The production and staging workflows already run `wrangler d1 migrations apply … --remote` (`staging-deploy.yml:107`, `production-deploy.yml:215`), so the Worker does not need to create the schema at request time.
+
+**Fix.** Stop running DDL on the request path in deployed environments. Keep one cheap readiness check if wanted (a single `SELECT` against a version row), and keep the full routine only for local/test (`HOSPAI_UNSAFE_LOCAL`) where no migration step runs. If any statement in the routine is not covered by a D1 migration file, add the migration first — the `closing_at` duplicate-column error seen locally shows the two paths already overlap.
+
+**Test.** Count D1 statements issued by the first request on a fresh isolate in a staging-shaped env: today ~140, after the fix ≤ 2.
+
+**Not measured:** per-statement latency on staging was inferred from deploy-log gaps, not instrumented.
+
+### P1. Every request makes 2–3 uncached D1 reads — **needs a spec**
+
+`resolveTenant` → `getProperty` (`registry.ts` ~:125) and `getOrg` (~:138) are uncached `SELECT`s against the single platform D1, which has one copy in WNAM with read replication off. Then `requirePermission` (`auth.ts:115`) calls the OrgDO.
+
+- **Latency (estimate):** from India each D1 read crosses the Pacific; ~0.5–0.8 s added to every request. This affects the first Indian hotel, not only scale.
+- **Throughput (estimate):** D1 executes one query at a time per database, ~1,000 queries/s at 1 ms each. At 2–3 reads per request that is roughly 300–1,000 hotels busy at the same moment across the whole platform.
+- `/me` writes `user_org` on every call (`user-org-index.ts:28`), adding writes to the same single database.
+
+**Fix direction.** Cache `getProperty` / `getOrg` per isolate with a short TTL, or project them to KV per `ARCHITECTURE.md` §4.3. Make the `user_org` upsert conditional (only when the row is missing or stale).
+
+**Spec decision required.** A cache means a suspended or cancelled tenant keeps working until the TTL expires. The spec must pick the TTL (the existing 60 s permission/entitlement cache is the precedent) and say whether kill-switch and purge bypass the cache. Do not ship a cache that lets purge or org cancel lag.
+
+### P2. D1 read replication is off
+
+Staging `hospai-platform-staging` reports replication disabled. Enabling it requires every read to go through the Sessions API (`withSession`), or reads stay on the primary. Do this together with P1: the cache removes most reads, replication makes the remainder local.
+
+---
+
+## G — per-hotel growth (PropertyDO)
+
+### G1. Night audit loads every folio line ever posted, twice, outside the try/catch
+
+**Sites:**
+
+- `apps/pms-core/src/property-do.ts:5382` — the audit snapshot calls `loadLedger` (all lines).
+- `apps/pms-core/src/property-do.ts:5501` → `prepareJournal(businessDate)` (`:5511`) → `buildJournalSnapshot` (`accounting-journal.ts:76`), which calls `loadLedger` again (`:77`) because the ledger from `:5382` is not passed in, then `loadPayments`.
+- `apps/pms-core/src/cashier-report.ts:121` — `loadLedger` is `SELECT … FROM folio_line fl … ORDER BY fl.rowid` with **no `WHERE`** (`:128–130`).
+
+The snapshot at `:5382` runs before the try/catch that starts at `:5513`, so a failure there is not caught per row (AGENTS.md §2 "Hotel-wide loops").
+
+**Estimate:** a Worker isolate has 128 MB. Holding every line plus derived maps twice runs out somewhere around **80,000–100,000 folio lines** — roughly 3–9 months for a 200-room hotel, depending on how many lines each stay posts. When it fails, the audit stops and **the business date cannot roll**. CPU time may fail first.
+
+**Fix.**
+
+1. Load only the lines the audit needs: the business date's lines, plus each tax child's parent (the rule that a tax child takes its parent's date is why the whole ledger is loaded today — fetch that by `tax_of` join, not by full scan).
+2. Pass the ledger already loaded into `prepareJournal` / `buildJournalSnapshot` (`input.ledger` exists for this).
+3. Build `Intl.DateTimeFormat` once per call, not per line, in `dateOfInstant` / `closedAtBusinessDateSync`.
+4. Same postings, same figures: the existing night-audit and journal specs must pass unchanged.
+
+### G2. Cashier reports load the whole ledger, payments and audit log
+
+Every cashier report — including the single-reservation folio view — calls `loadLedger` and `loadPayments` (`cashier-report.ts:247`) with no date filter, and some also read the audit log. A PropertyDO handles one request at a time, so while a large report loads, the front desk for that hotel waits.
+
+**Fix.** Filter by the report's date range or reservation in SQL. Keep the "tax child sits on the parent's date" rule by joining on `tax_of`, as in G1.
+
+### G3. No retention on idempotency, outbox, or audit log
+
+There is no `DELETE FROM idempotency`, `DELETE FROM outbox`, or `DELETE FROM audit_log` anywhere outside tests.
+
+**Estimate:** a 200-room hotel accumulates roughly **0.7–2 GB a year**, most of it idempotency rows (one per write, with the stored response), acked outbox rows and audit log. The DO SQLite limit is **10 GB**, so roughly 5–10 years for a mid-size hotel, sooner for large ones. The `ARCHITECTURE.md` estimate of "low hundreds of MB/year" should be corrected with measured numbers from the G-tests.
+
+**Fix (no spec needed):**
+
+- Idempotency: delete rows older than 7 days, in small batches, on the existing alarm. (Confirm no route promises a longer replay window; if one does, use that window.)
+- Outbox: delete acked rows older than a short window (e.g. 7 days), in batches.
+
+**Needs a spec (G3b):** audit log and old folio history are legal and accounting records. Their retention and archival to R2 is a product and compliance decision — how long, in what format, and how purge certificates cover the archive.
+
+### G4. Missing indexes — queries that scan the whole history
+
+Existing indexes were checked against the migrations at `fc9a5d2`. The fix must confirm each with `EXPLAIN QUERY PLAN` before and after.
+
+| Table (DO) | Query | Missing index | How often |
+|---|---|---|---|
+| `outbox` (Property) | `WHERE acked = 0 ORDER BY seq` (`packages/do-runtime/src/outbox.ts:136`, `:184`, `:188`) | `(acked, seq)` — there is no index on `outbox` at all | Every 30 s, every hotel |
+| `folio_line` (Property) | `WHERE business_date = ?` (`property-do.ts:5388` and reports) | `(business_date)` | Night audit, reports |
+| `reservation` (Property) | `checked_out_business_date = ?` | `(checked_out_business_date)` | Departures, reports |
+| `reservation` (Property) | `arrival_date <= ? AND departure_date > ?` (Room Plan, room picker, Dashboard) | The single-column `reservation_arrival_idx` matches every past stay for `<=`; needs a composite or status-filtered shape chosen from the query plan | Every desk screen load |
+| `audit_log` (Property) | lookups by `command_id` | `(command_id)` | Audit views |
+| `housekeeping_assignment` (Property) | `WHERE business_date = ?` | `(business_date)` | Housekeeping board |
+| `payment` (Property) | `WHERE shift_id = ?` | `(shift_id)` | Shift close, cashier |
+| `guest_blind_index` (Org) | by `guest_id` | `(guest_id)` | Every guest list/search |
+| `guest` (Org) | `ORDER BY created_at` | `(created_at)` | Guest directory |
+
+Also in OrgDO: `ensureGuestBlindIndex('missing')` (`org-do.ts:662`, called at `:3392` and `:3470`) scans every guest on **every** guest list and search to find rows without a blind index. Make it a one-off backfill (or track a high-water mark) instead of a per-request scan.
+
+**Estimate:** the desk screens stay acceptable for about 2–3 years of history; the outbox scan costs CPU on every hotel from early on; guest list/search slows noticeably at ~50,000 guests per org and takes seconds at ~500,000.
+
+**Pins:** one PropertyDO migration and one OrgDO migration; bump `PROPERTY_SCHEMA_HEAD` (58) and `ORG_SCHEMA_HEAD` (15) and the AGENTS.md pin table in the same commit.
+
+---
+
+## O — org (chain) growth
+
+### O1. Every request in a chain goes through one OrgDO — **needs a spec**
+
+`requirePermission` (`auth.ts:115–129`) calls `OrgDO.assertPermission` on every request, for every hotel in the org. The same OrgDO also serves guest decrypts, guest search, and identity checks at check-in. A DO handles roughly 1,000 simple requests per second (soft limit).
+
+**Estimate:** with G4 fixed, the practical ceiling is several hundred hotels in one org before the OrgDO becomes the bottleneck at peak.
+
+**Fix direction:** the §4.3 KV projection of permissions (or a short Worker-side cache, same TTL decision as P1). This is the same security trade-off as P1: a revoked user keeps access until the TTL expires. Decide both in one spec.
+
+### O2. OrgDO and OrgEntitlementDO get no location hint
+
+`packages/tenant-router/src/index.ts:156` passes a `locationHint` only when the caller supplies one, and no caller does; `resolveOrgEntitlementStub` (`:162`) never passes one. A DO is placed near its first caller, permanently. An org created from outside India (e.g. by an operator or a smoke test) can have its OrgDO far from its hotels for its whole life.
+
+**Fix:** pass `locationHintFromTimeZone` (`:68`) from the org's or first property's time zone when creating the stub, for both org namespaces. No migration needed; existing DOs keep their placement.
+
+---
+
+## J — platform-wide jobs
+
+### J1. Night audit starts at 02:00 local for every hotel, with no spread
+
+All hotels in one time zone start their audit in the same minute (India is one time zone). With G1 fixed the work per hotel is small, but the burst still lands on D1 (P1) and on OrgDOs at once.
+
+**Fix:** a stable per-property offset of a few minutes (e.g. hash of `propertyId` → 0–15 min), computed with the two-pass zoned time helper (AGENTS.md §2, `zonedMidnightMs`). Add DST cases.
+
+### J2. Health sweep checks every hotel in one cron invocation
+
+`ops-health-sweep.ts` iterates every property inside one scheduled run. **Estimate:** runs out of time somewhere in the low thousands of hotels. **Fix:** fan out through a Queue or Workflow in batches.
+
+### J3. Guest erasure and org purge visit hotels one at a time
+
+Sequential per-property calls. Fine for small chains; slow for large ones. **Fix:** bounded parallel fan-out (Workflow steps), keeping purge certificates per property.
+
+### J4. Smaller items (no action until measured)
+
+- Every PropertyDO wakes every 30 s for the outbox. Cost grows linearly with hotels; acceptable until G4's outbox index lands, then re-measure.
+- Copilot and `/me/tenants` fan out to every property the user can see. Cap or paginate when a user has more than a few dozen properties.
+
+---
+
+## What was verified versus estimated
+
+**Verified in code at `fc9a5d2`:** P0 routine and callers; G1 double load and the missing `WHERE`; the snapshot outside the try/catch; no retention deletes; the missing indexes in the G4 table (against the migration sources); no location hint on org stubs; `user_org` write on `/me`.
+
+**Estimated, not measured:** all "breaks at" figures (80–100k folio lines; 0.7–2 GB/year; 300–1,000 concurrent hotels on D1; 0.5–0.8 s per request from India; several hundred hotels per OrgDO; guest search slowdown thresholds). The seeded G-tests in item order above are the way to replace them with measured numbers.

@@ -4,7 +4,7 @@ This file is the engineering contract for **every** AI agent and human that chan
 
 If a user instruction conflicts with a product decision, the user wins. If convenience conflicts with this file, **this file wins**. Do not “fix” a rule by documenting the violation.
 
-Normative architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Product queue (prototype parity): [docs/roadmap.md](docs/roadmap.md) — take the first unchecked slice, then the next. Open defects: [docs/audit/2026-09-04-full-codebase-audit.md](docs/audit/2026-09-04-full-codebase-audit.md). SPA chrome: [`.cursor/rules/spa-page-chrome.mdc`](.cursor/rules/spa-page-chrome.mdc).
+Normative architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Product queue (prototype parity): [docs/roadmap.md](docs/roadmap.md) — take the first unchecked slice, then the next. Open defects: [docs/audit/2026-09-04-full-codebase-audit.md](docs/audit/2026-09-04-full-codebase-audit.md). Scaling findings: [docs/audit/2026-12-02-scaling-audit.md](docs/audit/2026-12-02-scaling-audit.md). SPA chrome: [`.cursor/rules/spa-page-chrome.mdc`](.cursor/rules/spa-page-chrome.mdc).
 
 ---
 

@@ -211,40 +211,27 @@ function chunks<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
-/**
- * The ledger for the report dates `from`..`to` (inclusive): `lines` are exactly the lines `loadLedger`
- * would give a `date` in that range, same order, same `date` and `tax`. `byId` also holds the lines
- * they point to through `tax_of` and `split_of` (the tax flag, a tax child's date and the three-hop
- * tender lookup need them); those are never in `lines`.
- *
- * Candidates are picked in SQL: a business date in range, or no business date and a `created_at`
- * inside the range padded by the widest time-zone offset, or a no-business-date tax child of such a
- * line. The exact `date` test then runs in JS, so the padding only has to be wide enough.
- */
-export function loadLedgerForDates(deps: LedgerDeps, from: string, to: string): Ledger {
-  const lo = Date.parse(`${from}T00:00:00Z`) - 2 * DAY_MS;
-  const hi = Date.parse(`${to}T00:00:00Z`) + 3 * DAY_MS;
-  const inRange = (alias: string) =>
-    `(${alias}.business_date BETWEEN ? AND ? OR (${alias}.business_date IS NULL AND ${alias}.created_at >= ? AND ${alias}.created_at < ?))`;
-  const raw = deps.sql
-    .exec(
-      `${LEDGER_SELECT}
-        WHERE ${inRange('fl')}
-           OR (fl.business_date IS NULL AND fl.tax_of IN (SELECT p.folio_line_id FROM folio_line p WHERE ${inRange('p')}))
-        ORDER BY fl.rowid`,
-      from,
-      to,
-      lo,
-      hi,
-      from,
-      to,
-      lo,
-      hi,
-    )
-    .toArray() as RawLine[];
-  const byId = new Map<string, Line>();
-  for (const r of raw) byId.set(r.folio_line_id, toLine(r));
+/** SQL for "a line this report range might own": a business date in range, or none and a `created_at` in the padded range. */
+function rangeCandidateSql(alias: string): string {
+  return `(${alias}.business_date BETWEEN ? AND ? OR (${alias}.business_date IS NULL AND ${alias}.created_at >= ? AND ${alias}.created_at < ?))`;
+}
 
+/** The bindings for one `rangeCandidateSql`: the dates, then the `created_at` window padded by the widest time-zone offset. */
+function rangeCandidateBindings(from: string, to: string): [string, string, number, number] {
+  return [from, to, Date.parse(`${from}T00:00:00Z`) - 2 * DAY_MS, Date.parse(`${to}T00:00:00Z`) + 3 * DAY_MS];
+}
+
+/** `WHERE` text for the lines of a range: candidates, and no-business-date tax children of candidates. */
+function rangeLinesSql(): string {
+  return `${rangeCandidateSql('fl')}
+           OR (fl.business_date IS NULL AND fl.tax_of IN (SELECT p.folio_line_id FROM folio_line p WHERE ${rangeCandidateSql('p')}))`;
+}
+
+/**
+ * Adds to `byId` the lines its lines point to through `tax_of` and `split_of` (the tax flag, a tax
+ * child's date and the three-hop tender lookup need them), round by round until nothing is missing.
+ */
+function expandReferences(deps: LedgerDeps, byId: Map<string, Line>): void {
   const requested = new Set<string>();
   let frontier: Line[] = [...byId.values()];
   for (let round = 0; round < REFERENCE_ROUNDS && frontier.length > 0; round++) {
@@ -268,10 +255,225 @@ export function loadLedgerForDates(deps: LedgerDeps, from: string, to: string): 
       }
     }
   }
+}
 
+/** Lines by id, in rowid order, with their date and tax flag set (what every loader ends with). */
+function stampedById(deps: LedgerDeps, byId: Map<string, Line>): Line[] {
   const loaded = [...byId.values()].sort((a, b) => a.seq - b.seq);
   stampLines(loaded, byId, deps.dateOfInstant);
+  return loaded;
+}
+
+/**
+ * The ledger for the report dates `from`..`to` (inclusive): `lines` are exactly the lines `loadLedger`
+ * would give a `date` in that range, same order, same `date` and `tax`. `byId` also holds the lines
+ * they point to through `tax_of` and `split_of` (the tax flag, a tax child's date and the three-hop
+ * tender lookup need them); those are never in `lines`.
+ *
+ * Candidates are picked in SQL: a business date in range, or no business date and a `created_at`
+ * inside the range padded by the widest time-zone offset, or a no-business-date tax child of such a
+ * line. The exact `date` test then runs in JS, so the padding only has to be wide enough.
+ */
+export function loadLedgerForDates(deps: LedgerDeps, from: string, to: string): Ledger {
+  const bind = rangeCandidateBindings(from, to);
+  const raw = deps.sql
+    .exec(`${LEDGER_SELECT} WHERE ${rangeLinesSql()} ORDER BY fl.rowid`, ...bind, ...bind)
+    .toArray() as RawLine[];
+  const byId = new Map<string, Line>();
+  for (const r of raw) byId.set(r.folio_line_id, toLine(r));
+  expandReferences(deps, byId);
+  const loaded = stampedById(deps, byId);
   return { lines: loaded.filter((l) => l.date >= from && l.date <= to), byId };
+}
+
+/**
+ * The ledger of one reservation: `lines` are the lines `loadLedger` would give with that
+ * `reservationId`, same order, date and tax flag, and `byId` also holds the lines they point to.
+ */
+export function loadLedgerForReservation(deps: LedgerDeps, reservationId: string): Ledger {
+  const raw = deps.sql
+    .exec(`${LEDGER_SELECT} WHERE fl.reservation_id = ? ORDER BY fl.rowid`, reservationId)
+    .toArray() as RawLine[];
+  const byId = new Map<string, Line>();
+  for (const r of raw) byId.set(r.folio_line_id, toLine(r));
+  expandReferences(deps, byId);
+  const loaded = stampedById(deps, byId);
+  return { lines: loaded.filter((l) => l.reservationId === reservationId), byId };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sums of the ledger dated before a date, without loading the lines
+// ---------------------------------------------------------------------------------------------
+
+/** What `sumLedgerBefore` knows of one folio window. */
+export type WindowSum = {
+  /** Sum of the window's ledger amounts dated before the date (less its city-ledger receivables when asked). */
+  balance: number;
+  /** Rowid of the window's first such line (the order `loadLedger` meets windows in). */
+  firstSeq: number;
+};
+
+/**
+ * Lines whose report date is certainly before `?` (a business date, or an instant below the padded
+ * band), written against `folio_line fl LEFT JOIN folio_line p ON p.folio_line_id = fl.tax_of`.
+ * The rule mirrors `stampLines`: a business date wins; else a tax child takes its parent's date
+ * (the parent's business date, else the parent's instant); else the line's own instant.
+ * Bindings: before, lo, before, lo.
+ */
+const CERTAINLY_BEFORE_SQL = `(
+  (fl.business_date IS NOT NULL AND fl.business_date < ?)
+  OR (fl.business_date IS NULL AND p.folio_line_id IS NULL AND fl.created_at < ?)
+  OR (fl.business_date IS NULL AND p.folio_line_id IS NOT NULL
+      AND ((p.business_date IS NOT NULL AND p.business_date < ?)
+        OR (p.business_date IS NULL AND p.created_at < ?))))`;
+const SUM_FROM = `FROM folio_line fl LEFT JOIN folio_line p ON p.folio_line_id = fl.tax_of`;
+/** Window ids per statement, leaving room for the date bindings. */
+const WINDOW_CHUNK = 80;
+
+type BandLine = { windowId: string; ledger: number; seq: number };
+
+/**
+ * The lines dated before `before` that SQL cannot place: no business date, and the instant that
+ * decides their date (their own, or their parent's for a tax child) inside the band around
+ * `before`, which is wider than any time-zone offset. Decided here with `dateOfInstant`.
+ */
+function bandLinesBefore(deps: LedgerDeps, before: string, lo: number, hi: number, windowIds?: readonly string[]): BandLine[] {
+  const out: BandLine[] = [];
+  const run = (restriction: string, ids: readonly string[]) => {
+    const rows = deps.sql
+      .exec(
+        `SELECT fl.rowid AS seq, fl.folio_window_id AS w, fl.ledger_amount_minor AS amount,
+                COALESCE(p.created_at, fl.created_at) AS gov
+           ${SUM_FROM}
+          WHERE fl.business_date IS NULL
+            AND ((p.folio_line_id IS NULL AND fl.created_at >= ? AND fl.created_at < ?)
+              OR (p.folio_line_id IS NOT NULL AND p.business_date IS NULL AND p.created_at >= ? AND p.created_at < ?))
+            ${restriction}`,
+        lo,
+        hi,
+        lo,
+        hi,
+        ...ids,
+      )
+      .toArray() as Array<{ seq: number; w: string; amount: number; gov: number }>;
+    for (const r of rows) {
+      if (deps.dateOfInstant(Number(r.gov)) < before) out.push({ windowId: r.w, ledger: Number(r.amount), seq: Number(r.seq) });
+    }
+  };
+  if (windowIds === undefined) run('', []);
+  else for (const ids of chunks([...windowIds], WINDOW_CHUNK)) run(`AND fl.folio_window_id IN (${ids.map(() => '?').join(',')})`, ids);
+  return out;
+}
+
+/**
+ * The sum of the ledger lines whose report date is before `before` (a `YYYY-MM-DD`, exclusive), as
+ * `loadLedger` would date them, without loading the lines: SQL sums the lines whose date is certain,
+ * and only the lines dated by an instant near `before` come back to be decided in JS.
+ *
+ * Without `by`, the one total. With `by`, the sum per folio window (as a `WindowSum`): `windowIds`
+ * limits it to those windows (every one that has a line), else it is the windows whose balance is
+ * not zero; `cityLedgerThrough` takes the window's city-ledger receivables (charge and adjustment
+ * entries with a business date up to it) off its balance, as the guest trial balance does.
+ */
+export type SumBy = { windowIds?: readonly string[]; cityLedgerThrough?: string };
+
+export function sumLedgerBefore<B extends SumBy | undefined = undefined>(
+  deps: LedgerDeps,
+  before: string,
+  by?: B,
+): B extends SumBy ? Map<string, WindowSum> : number {
+  return sumLedgerBeforeImpl(deps, before, by) as B extends SumBy ? Map<string, WindowSum> : number;
+}
+
+function sumLedgerBeforeImpl(deps: LedgerDeps, before: string, by?: SumBy): number | Map<string, WindowSum> {
+  const mid = Date.parse(`${before}T00:00:00Z`);
+  const lo = mid - 2 * DAY_MS;
+  const hi = mid + 2 * DAY_MS;
+  if (by === undefined) {
+    const row = deps.sql
+      .exec(`SELECT COALESCE(SUM(fl.ledger_amount_minor), 0) AS s ${SUM_FROM} WHERE ${CERTAINLY_BEFORE_SQL}`, before, lo, before, lo)
+      .toArray()[0] as { s: number };
+    let total = Number(row.s);
+    for (const l of bandLinesBefore(deps, before, lo, hi)) total += l.ledger;
+    return total;
+  }
+
+  const clDate = by.cityLedgerThrough;
+  type Certain = { sum: number; cl: number; firstSeq: number };
+  const certain = new Map<string, Certain>();
+  const certainRows = (restriction: string, ids: readonly string[], nonZeroOnly: boolean) => {
+    const cl = clDate !== undefined;
+    const rows = deps.sql
+      .exec(
+        `SELECT fl.folio_window_id AS w, SUM(fl.ledger_amount_minor) AS s, MIN(fl.rowid) AS first_seq,
+                ${cl ? 'COALESCE(c.cl, 0)' : '0'} AS cl
+           ${SUM_FROM}
+           ${
+             cl
+               ? `LEFT JOIN (SELECT folio_window_id AS cw, SUM(amount_minor) AS cl FROM city_ledger_entry
+                              WHERE kind != 'payment' AND folio_window_id IS NOT NULL AND business_date <= ?
+                              GROUP BY folio_window_id) c ON c.cw = fl.folio_window_id`
+               : ''
+           }
+          WHERE ${CERTAINLY_BEFORE_SQL} ${restriction}
+          GROUP BY fl.folio_window_id
+          ${nonZeroOnly ? `HAVING SUM(fl.ledger_amount_minor) - ${cl ? 'COALESCE(c.cl, 0)' : '0'} != 0` : ''}`,
+        ...(cl ? [clDate] : []),
+        before,
+        lo,
+        before,
+        lo,
+        ...ids,
+      )
+      .toArray() as Array<{ w: string; s: number; first_seq: number; cl: number }>;
+    for (const r of rows) certain.set(r.w, { sum: Number(r.s), cl: Number(r.cl), firstSeq: Number(r.first_seq) });
+  };
+  const inList = (ids: readonly string[]) => `AND fl.folio_window_id IN (${ids.map(() => '?').join(',')})`;
+
+  const band = new Map<string, { sum: number; firstSeq: number }>();
+  for (const l of bandLinesBefore(deps, before, lo, hi, by.windowIds)) {
+    const cur = band.get(l.windowId);
+    if (cur) {
+      cur.sum += l.ledger;
+      cur.firstSeq = Math.min(cur.firstSeq, l.seq);
+    } else band.set(l.windowId, { sum: l.ledger, firstSeq: l.seq });
+  }
+
+  if (by.windowIds === undefined) {
+    certainRows('', [], true);
+    // A window whose certain lines net to nothing can still be moved by a band line.
+    const extra = [...band.keys()].filter((w) => !certain.has(w));
+    for (const ids of chunks(extra, WINDOW_CHUNK)) certainRows(inList(ids), ids, false);
+  } else {
+    for (const ids of chunks([...by.windowIds], WINDOW_CHUNK)) certainRows(inList(ids), ids, false);
+  }
+  // A window with band lines and no certain ones still owes its city-ledger receivables.
+  const clOnly = new Map<string, number>();
+  if (clDate !== undefined) {
+    const need = [...band.keys()].filter((w) => !certain.has(w));
+    for (const ids of chunks(need, WINDOW_CHUNK)) {
+      const rows = deps.sql
+        .exec(
+          `SELECT folio_window_id AS w, SUM(amount_minor) AS cl FROM city_ledger_entry
+            WHERE kind != 'payment' AND business_date <= ? AND folio_window_id IN (${ids.map(() => '?').join(',')})
+            GROUP BY folio_window_id`,
+          clDate,
+          ...ids,
+        )
+        .toArray() as Array<{ w: string; cl: number }>;
+      for (const r of rows) clOnly.set(r.w, Number(r.cl));
+    }
+  }
+
+  const out = new Map<string, WindowSum>();
+  for (const w of new Set([...certain.keys(), ...band.keys()])) {
+    const c = certain.get(w);
+    const b = band.get(w);
+    const balance = (c?.sum ?? 0) + (b?.sum ?? 0) - (c ? c.cl : (clOnly.get(w) ?? 0));
+    if (by.windowIds === undefined && balance === 0) continue;
+    out.set(w, { balance, firstSeq: Math.min(c?.firstSeq ?? Infinity, b?.firstSeq ?? Infinity) });
+  }
+  return out;
 }
 
 /**
@@ -448,52 +650,65 @@ type AuditEvent = {
   reservationId: string | null;
 };
 
-function readAudit(deps: CashierReportDeps, commandIds: readonly string[]): AuditEvent[] {
+const AUDIT_SELECT = `SELECT seq, at, actor, command_id, entity_id, after_json, shift_id, reservation_id FROM audit_log`;
+
+type AuditRow = {
+  seq: number;
+  at: number;
+  actor: string;
+  command_id: string;
+  entity_id: string;
+  after_json: string;
+  shift_id: string | null;
+  reservation_id: string | null;
+};
+
+/** The audit rows of `commandIds` whose `at` is inside the instants the report dates `from`..`to` can fall on. */
+function readAuditInRange(deps: CashierReportDeps, commandIds: readonly string[], from: string, to: string): AuditEvent[] {
+  const [, , lo, hi] = rangeCandidateBindings(from, to);
   const rows = deps.sql
     .exec(
-      `SELECT seq, at, actor, command_id, entity_id, after_json, shift_id, reservation_id
-         FROM audit_log
-        WHERE command_id IN (${commandIds.map(() => '?').join(', ')})
+      `${AUDIT_SELECT}
+        WHERE command_id IN (${commandIds.map(() => '?').join(', ')}) AND at >= ? AND at < ?
         ORDER BY seq`,
       ...commandIds,
+      lo,
+      hi,
     )
-    .toArray() as Array<{
-    seq: number;
-    at: number;
-    actor: string;
-    command_id: string;
-    entity_id: string;
-    after_json: string;
-    shift_id: string | null;
-    reservation_id: string | null;
-  }>;
-  return rows.map((r) => {
-    let after: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(r.after_json) as unknown;
-      if (parsed && typeof parsed === 'object') after = parsed as Record<string, unknown>;
-    } catch {
-      /* an unreadable payload reads as empty */
-    }
-    return {
-      seq: Number(r.seq),
-      at: Number(r.at),
-      actor: r.actor,
-      commandId: r.command_id,
-      entityId: r.entity_id,
-      after,
-      shiftId: r.shift_id,
-      reservationId: r.reservation_id,
-    };
-  });
+    .toArray() as AuditRow[];
+  return rows.map(toAuditEvent);
 }
 
-function shiftOpenedAtMap(deps: CashierReportDeps): Map<string, number> {
-  const rows = deps.sql.exec(`SELECT shift_id, opened_at FROM shift`).toArray() as Array<{
-    shift_id: string;
-    opened_at: number;
-  }>;
-  return new Map(rows.map((r) => [r.shift_id, Number(r.opened_at)]));
+function toAuditEvent(r: AuditRow): AuditEvent {
+  let after: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(r.after_json) as unknown;
+    if (parsed && typeof parsed === 'object') after = parsed as Record<string, unknown>;
+  } catch {
+    /* an unreadable payload reads as empty */
+  }
+  return {
+    seq: Number(r.seq),
+    at: Number(r.at),
+    actor: r.actor,
+    commandId: r.command_id,
+    entityId: r.entity_id,
+    after,
+    shiftId: r.shift_id,
+    reservationId: r.reservation_id,
+  };
+}
+
+/** When each of the given shifts was opened. */
+function shiftOpenedAtMap(deps: CashierReportDeps, shiftIds: Iterable<string>): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const ids of chunks([...new Set(shiftIds)], IN_CHUNK)) {
+    const rows = deps.sql
+      .exec(`SELECT shift_id, opened_at FROM shift WHERE shift_id IN (${ids.map(() => '?').join(',')})`, ...ids)
+      .toArray() as Array<{ shift_id: string; opened_at: number }>;
+    for (const r of rows) out.set(r.shift_id, Number(r.opened_at));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -612,18 +827,105 @@ type PaymentSideEvent = {
   reason: string | null;
 };
 
-/** Payment-side events from the audit log, each joined to its ledger line for the amount. */
-function paymentSideEvents(deps: CashierReportDeps, ledger: Ledger): PaymentSideEvent[] {
-  const audit = readAudit(deps, [
-    'folio.authorize',
-    'folio.capture',
-    'folio.record_cash_payment',
-    'folio.record_upi_payment',
-    'folio.refund',
-    'folio.void',
-    'folio.post_discount',
-  ]);
-  const payments = loadPayments(deps);
+const PAYMENT_SIDE_COMMANDS = [
+  'folio.authorize',
+  'folio.capture',
+  'folio.record_cash_payment',
+  'folio.record_upi_payment',
+  'folio.refund',
+  'folio.void',
+  'folio.post_discount',
+];
+
+/**
+ * The payment-side audit rows that can belong to an event dated `from`..`to`. An event is dated by
+ * its ledger line (received, refund, discount) or by `at` (everything else), so a row qualifies by:
+ *   - `at` inside the instants those dates can fall on; or
+ *   - its entity being a line that might be dated in range (a discount), the payment on such a line
+ *     (a capture), or the payment a refund line in range belongs to (the capture's payment id, else
+ *     the id prefix before `:refund:`, as `refundLinesByPayment` reads it).
+ * Both are supersets: the exact date test still runs on the events.
+ */
+function readPaymentSideAudit(deps: CashierReportDeps, from: string, to: string): Map<number, AuditEvent> {
+  const out = new Map<number, AuditEvent>();
+  for (const e of readAuditInRange(deps, PAYMENT_SIDE_COMMANDS, from, to)) out.set(e.seq, e);
+  const bind = rangeCandidateBindings(from, to);
+  const rows = deps.sql
+    .exec(
+      `WITH cand AS MATERIALIZED (
+         SELECT fl.folio_line_id AS id, fl.payment_id AS payment_id, fl.source AS source, fl.split_of AS split_of
+           FROM folio_line fl
+          WHERE ${rangeLinesSql()})
+       ${AUDIT_SELECT}
+        WHERE command_id IN (${PAYMENT_SIDE_COMMANDS.map(() => '?').join(', ')})
+          AND entity_id IN (
+            SELECT id FROM cand
+            UNION SELECT payment_id FROM cand WHERE payment_id IS NOT NULL
+            UNION SELECT c.payment_id FROM cand r JOIN folio_line c ON c.folio_line_id = r.split_of
+                   WHERE r.source = 'PAYMENT_REFUND' AND c.payment_id IS NOT NULL
+            UNION SELECT CASE WHEN instr(id, ':refund:') > 0 THEN substr(id, 1, instr(id, ':refund:') - 1) ELSE id END
+                    FROM cand WHERE source = 'PAYMENT_REFUND' AND split_of IS NOT NULL)
+        ORDER BY seq`,
+      ...bind,
+      ...bind,
+      ...PAYMENT_SIDE_COMMANDS,
+    )
+    .toArray() as AuditRow[];
+  for (const r of rows) out.set(Number(r.seq), toAuditEvent(r));
+  return out;
+}
+
+/**
+ * Payment-side events dated `from`..`to` or near it, from the audit log, each joined to its ledger
+ * line for the amount; the caller applies the exact date filter. Reads the rows that can matter
+ * (`readPaymentSideAudit`), then for the payments they name every line the event rules look at:
+ * all lines with that payment id (the first `PAYMENT` one is the capture), every refund line that
+ * belongs to the payment, and every `folio.refund` audit row of the payment (the n-th audit row
+ * pairs with the n-th refund line). So captures, refund indices and dates come out as from the
+ * whole ledger and the whole log.
+ */
+function paymentSideEvents(deps: CashierReportDeps, from: string, to: string): PaymentSideEvent[] {
+  const rows = readPaymentSideAudit(deps, from, to);
+  const paymentIds = new Set<string>();
+  const discountIds = new Set<string>();
+  for (const e of rows.values()) (e.commandId === 'folio.post_discount' ? discountIds : paymentIds).add(e.entityId);
+
+  for (const ids of chunks([...paymentIds], IN_CHUNK - 1)) {
+    const refundRows = deps.sql
+      .exec(
+        `${AUDIT_SELECT} WHERE command_id = 'folio.refund' AND entity_id IN (${ids.map(() => '?').join(',')}) ORDER BY seq`,
+        ...ids,
+      )
+      .toArray() as AuditRow[];
+    for (const r of refundRows) rows.set(Number(r.seq), toAuditEvent(r));
+  }
+  const audit = [...rows.values()].sort((a, b) => a.seq - b.seq);
+
+  const byId = new Map<string, Line>();
+  const load = (where: string, ...bindings: unknown[]) => {
+    for (const r of deps.sql.exec(`${LEDGER_SELECT} WHERE ${where}`, ...bindings).toArray() as RawLine[]) {
+      byId.set(r.folio_line_id, toLine(r));
+    }
+  };
+  const inList = (ids: readonly string[]) => ids.map(() => '?').join(',');
+  for (const ids of chunks([...paymentIds], IN_CHUNK)) load(`fl.payment_id IN (${inList(ids)})`, ...ids);
+  // Refund lines of those payments: those pointing at one of their lines, or named `<payment>:refund:<n>`.
+  for (const ids of chunks([...byId.keys()], IN_CHUNK)) {
+    load(`fl.source = 'PAYMENT_REFUND' AND fl.split_of IN (${inList(ids)})`, ...ids);
+  }
+  for (const ids of chunks([...paymentIds], 40)) {
+    load(
+      `fl.source = 'PAYMENT_REFUND' AND fl.split_of IS NOT NULL AND (${ids
+        .map(() => '(fl.folio_line_id >= ? AND fl.folio_line_id < ?)')
+        .join(' OR ')})`,
+      ...ids.flatMap((id) => [`${id}:refund:`, `${id}:refund;`]),
+    );
+  }
+  for (const ids of chunks([...discountIds], IN_CHUNK)) load(`fl.folio_line_id IN (${inList(ids)})`, ...ids);
+  expandReferences(deps, byId);
+  const ledger: Ledger = { lines: stampedById(deps, byId), byId };
+
+  const payments = loadPayments(deps, paymentIds);
   const captures = captureLineByPayment(ledger);
   const refunds = refundLinesByPayment(ledger);
   const refundSeen = new Map<string, number>();
@@ -721,18 +1023,20 @@ const AUDIT_KIND_WORD: Record<string, string> = {
 
 function buildCashierAudit(
   deps: CashierReportDeps,
-  ledger: Ledger,
   p: { from: string; to: string; tender?: string; cashier?: string },
 ): Built | null {
   const stay = stayLookup(deps);
-  const opened = shiftOpenedAtMap(deps);
-  const events = paymentSideEvents(deps, ledger)
+  const events = paymentSideEvents(deps, p.from, p.to)
     .filter((e) => e.kind !== 'discount')
     .filter((e) => e.date >= p.from && e.date <= p.to)
     .filter((e) => (p.tender ? e.payment?.tender === p.tender : true))
     .filter((e) => (p.cashier ? e.actor === p.cashier : true))
     .sort((a, b) => a.at - b.at || a.seq - b.seq);
   if (events.length > REPORT_ROW_CAP) return null;
+  const opened = shiftOpenedAtMap(
+    deps,
+    events.flatMap((e) => (e.shiftId ? [e.shiftId] : [])),
+  );
   let net = 0;
   const rows = events.map((e) => {
     if ((e.kind === 'received' || e.kind === 'refund') && e.amount !== null) net += e.amount;
@@ -753,11 +1057,7 @@ function buildCashierAudit(
   return { rows, totals: { amount: net } };
 }
 
-function buildCorrections(
-  deps: CashierReportDeps,
-  ledger: Ledger,
-  p: { from: string; to: string },
-): Built | null {
+function buildCorrections(deps: CashierReportDeps, p: { from: string; to: string }): Built | null {
   const stay = stayLookup(deps);
   type Row = { at: number; seq: number; row: ReportRow };
   const out: Row[] = [];
@@ -787,7 +1087,7 @@ function buildCorrections(
       },
     });
   };
-  for (const e of paymentSideEvents(deps, ledger)) {
+  for (const e of paymentSideEvents(deps, p.from, p.to)) {
     if (e.date < p.from || e.date > p.to) continue;
     if (e.kind === 'voided') {
       push(e.at, e.seq, 'Payment voided', e.actor, e.reservationId, e.amount, e.reason, tenderWord(e.payment?.tender) || null);
@@ -797,7 +1097,7 @@ function buildCorrections(
       push(e.at, e.seq, 'Discount', e.actor, e.reservationId, e.amount, e.reason, null);
     }
   }
-  const invoices = readAudit(deps, ['invoice.void']);
+  const invoices = readAuditInRange(deps, ['invoice.void'], p.from, p.to);
   for (const a of invoices) {
     const date = deps.dateOfInstant(a.at);
     if (date < p.from || date > p.to) continue;
@@ -815,7 +1115,7 @@ function buildCorrections(
       inv[0]?.invoice_number ?? null,
     );
   }
-  for (const a of readAudit(deps, ['reservations.undo_check_out'])) {
+  for (const a of readAuditInRange(deps, ['reservations.undo_check_out'], p.from, p.to)) {
     const date = deps.dateOfInstant(a.at);
     if (date < p.from || date > p.to) continue;
     push(
@@ -838,18 +1138,41 @@ function buildCorrections(
 // 4. Deposit activity, 5. Deposit ledger
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * When each of the given reservations first checked in, from the audit log. An audit row counts for
+ * `reservation_id`, else `entity_id`; the first one by `seq` wins.
+ */
+function firstCheckInByReservation(deps: CashierReportDeps, reservationIds: Iterable<string>): Map<string, number> {
+  const first = new Map<string, number>();
+  // Each id is bound twice (the reservation column, the entity column): half a statement of ids per chunk.
+  for (const ids of chunks([...new Set(reservationIds)], Math.floor((IN_CHUNK - 1) / 2))) {
+    const list = ids.map(() => '?').join(',');
+    const rows = deps.sql
+      .exec(
+        `${AUDIT_SELECT}
+          WHERE command_id = 'reservations.check_in'
+            AND (reservation_id IN (${list}) OR (reservation_id IS NULL AND entity_id IN (${list})))
+          ORDER BY seq`,
+        ...ids,
+        ...ids,
+      )
+      .toArray() as AuditRow[];
+    for (const row of rows) {
+      const a = toAuditEvent(row);
+      const id = a.reservationId ?? a.entityId;
+      if (!first.has(id)) first.set(id, a.at);
+    }
+  }
+  return first;
+}
+
 function buildDepositActivity(
   deps: CashierReportDeps,
   ledger: Ledger,
   p: { from: string; to: string },
 ): Built | null {
   const stay = stayLookup(deps);
-  const payments = loadPayments(deps);
-  const firstCheckIn = new Map<string, number>();
-  for (const a of readAudit(deps, ['reservations.check_in'])) {
-    const id = a.reservationId ?? a.entityId;
-    if (!firstCheckIn.has(id)) firstCheckIn.set(id, a.at);
-  }
+  const payments = loadPayments(deps, paymentIdsOf(ledger));
   // Received before the stay checked in; a stay checked in with no record of when counts a payment
   // dated before its arrival.
   const preArrival = (line: Line): boolean => {
@@ -870,10 +1193,20 @@ function buildDepositActivity(
         l.date <= p.to,
     )
     .sort((a, b) => (a.date === b.date ? a.createdAt - b.createdAt || a.seq - b.seq : a.date < b.date ? -1 : 1));
+  // When each candidate's stay checked in: only the stays of the candidates' captures matter.
+  const captureOf = (l: Line): Line | undefined =>
+    l.source === 'PAYMENT_REFUND' && l.splitOf ? ledger.byId.get(l.splitOf) : l;
+  const firstCheckIn = firstCheckInByReservation(
+    deps,
+    candidates.flatMap((l) => {
+      const capture = captureOf(l);
+      return capture ? [capture.reservationId] : [];
+    }),
+  );
   const rows: ReportRow[] = [];
   let net = 0;
   for (const l of candidates) {
-    const capture = l.source === 'PAYMENT_REFUND' && l.splitOf ? ledger.byId.get(l.splitOf) : l;
+    const capture = captureOf(l);
     if (!capture || !preArrival(capture)) continue;
     const payment = capture.paymentId ? payments.get(capture.paymentId) : undefined;
     const s = stay(l.reservationId);
@@ -935,7 +1268,7 @@ function buildDetailedFolio(
   if (!stays[0]) return { notFound: true };
   const s = stayOf(stays[0]);
   const names = chargeCodeNames(deps);
-  const payments = loadPayments(deps);
+  const payments = loadPayments(deps, paymentIdsOf(ledger));
   const nameOf = (code: string) => names.get(code) ?? code;
 
   const mine = ledger.lines.filter((l) => l.reservationId === reservationId);
@@ -1090,10 +1423,11 @@ function buildOpenFolioRegister(deps: CashierReportDeps, date: string): Built | 
   // The balance as at the end of the date; today's is the live window balance.
   let asOf: Map<string, number> | null = null;
   if (date < deps.businessDate) {
-    asOf = new Map();
-    for (const l of loadLedger(deps).lines) {
-      if (l.date <= date) asOf.set(l.windowId, (asOf.get(l.windowId) ?? 0) + l.ledger);
-    }
+    // Lines dated up to the end of `date`, summed for the hold windows only.
+    const sums = sumLedgerBefore(deps, addDays(date, 1), {
+      windowIds: [...new Set(active.map((h) => h.folio_window_id))],
+    });
+    asOf = new Map([...sums].map(([windowId, w]) => [windowId, w.balance]));
   }
   let total = 0;
   const rows = active.map((h) => {
@@ -1127,9 +1461,27 @@ function buildTaxReport(
   const names = chargeCodeNames(deps);
   const nameOf = (code: string) => names.get(code) ?? code;
   // Non-tax reversal lines by (original line, source): the reversed parent of a reversed tax line.
-  const reversalParents = new Map<string, Line>();
+  // Only those of the parents the range's reversed tax lines point at are read; the last one by rowid wins.
+  const wantedParents = new Set<string>();
   for (const l of ledger.lines) {
-    if (!l.tax && l.source != null && REVERSAL_SOURCES.has(l.source) && l.splitOf != null) {
+    if (!l.tax || l.date < p.from || l.date > p.to || l.taxOf != null || l.splitOf == null || l.source == null) continue;
+    const original = ledger.byId.get(l.splitOf);
+    if (original?.taxOf != null) wantedParents.add(original.taxOf);
+  }
+  const reversalParents = new Map<string, Line>();
+  for (const ids of chunks([...wantedParents], IN_CHUNK - 2)) {
+    const raw = deps.sql
+      .exec(
+        `${LEDGER_SELECT}
+          WHERE fl.source IN ('SPLIT_REVERSAL', 'TRANSFER_REVERSAL') AND fl.split_of IN (${ids.map(() => '?').join(',')})
+          ORDER BY fl.rowid`,
+        ...ids,
+      )
+      .toArray() as RawLine[];
+    for (const r of raw) {
+      const l = toLine(r);
+      // A tax line is a tax child or the reversal of one; a reversal here points at a parent that has no tax parent.
+      if (l.taxOf != null || ledger.byId.get(l.splitOf!)?.taxOf != null) continue;
       reversalParents.set(`${l.splitOf}|${l.source}`, l);
     }
   }
@@ -1190,37 +1542,40 @@ function buildTrialBalance(
 ): Built | null {
   const zero = () => ({ charges: 0, taxes: 0, payments: 0, adjustments: 0, transfers: 0 });
   const byDate = new Map<string, ReturnType<typeof zero>>();
-  let opening = 0;
+  // `ledger` holds the lines dated in the range; what came before is a sum, never loaded.
+  const opening = sumLedgerBefore(deps, p.from);
   for (const l of ledger.lines) {
-    if (l.date < p.from) {
-      opening += l.ledger;
-    } else if (l.date <= p.to) {
-      const m = byDate.get(l.date) ?? zero();
-      m[movementColumn(l)] += l.ledger;
-      byDate.set(l.date, m);
-    }
+    const m = byDate.get(l.date) ?? zero();
+    m[movementColumn(l)] += l.ledger;
+    byDate.set(l.date, m);
   }
   // City ledger entries: a receivable (charge, adjustment) is posted for a COMPANY window with no
   // folio line, so the window keeps its balance. It leaves the guest ledger here, as a transfer to
   // the city ledger dated by the entry's business date, so the two sections never count it twice.
+  const before = deps.sql
+    .exec(
+      `SELECT COALESCE(SUM(CASE WHEN kind = 'payment' THEN -amount_minor ELSE amount_minor END), 0) AS ar,
+              COALESCE(SUM(CASE WHEN kind != 'payment' THEN amount_minor ELSE 0 END), 0) AS receivables
+         FROM city_ledger_entry WHERE business_date < ?`,
+      p.from,
+    )
+    .toArray()[0] as { ar: number; receivables: number };
+  const arOpening = Number(before.ar);
+  const receivablesBefore = Number(before.receivables);
   const entries = deps.sql
-    .exec(`SELECT kind, amount_minor, business_date FROM city_ledger_entry`)
+    .exec(
+      `SELECT kind, amount_minor, business_date FROM city_ledger_entry WHERE business_date >= ? AND business_date <= ?`,
+      p.from,
+      p.to,
+    )
     .toArray() as Array<{ kind: string; amount_minor: number; business_date: string }>;
-  let arOpening = 0;
-  let receivablesBefore = 0;
   const arByDate = new Map<string, { receivables: number; settlements: number }>();
   for (const e of entries) {
     const amount = Number(e.amount_minor);
-    const signed = e.kind === 'payment' ? -amount : amount;
-    if (e.business_date < p.from) {
-      arOpening += signed;
-      if (e.kind !== 'payment') receivablesBefore += amount;
-    } else if (e.business_date <= p.to) {
-      const cell = arByDate.get(e.business_date) ?? { receivables: 0, settlements: 0 };
-      if (e.kind === 'payment') cell.settlements += amount;
-      else cell.receivables += amount;
-      arByDate.set(e.business_date, cell);
-    }
+    const cell = arByDate.get(e.business_date) ?? { receivables: 0, settlements: 0 };
+    if (e.kind === 'payment') cell.settlements += amount;
+    else cell.receivables += amount;
+    arByDate.set(e.business_date, cell);
   }
   const rows: ReportRow[] = [];
   let running = opening - receivablesBefore;
@@ -1261,50 +1616,58 @@ function buildTrialBalance(
   return { rows, totals: null };
 }
 
-function buildGuestTrialBalance(deps: CashierReportDeps, ledger: Ledger, date: string): Built | null {
-  const balances = new Map<string, { balance: number; line: Line }>();
-  for (const l of ledger.lines) {
-    if (l.date > date) continue;
-    const cur = balances.get(l.windowId);
-    if (cur) cur.balance += l.ledger;
-    else balances.set(l.windowId, { balance: l.ledger, line: l });
+function buildGuestTrialBalance(deps: CashierReportDeps, date: string): Built | null {
+  // Windows with a line dated up to the end of `date` and a balance left after the receivables
+  // posted to the city ledger for them (those left the guest ledger, see the trial balance).
+  const open = sumLedgerBefore(deps, addDays(date, 1), { cityLedgerThrough: date });
+  if (open.size === 0) return { rows: [], totals: { balance: 0 } };
+
+  // Each window as its first dated line shows it (`loadLedger` met windows in that order), and its stay.
+  type Open = { windowId: string; balance: number; firstSeq: number; reservationId: string; windowKind: string; billedParty: string | null };
+  const first = new Map<number, { reservationId: string; windowKind: string; billedParty: string | null }>();
+  for (const seqs of chunks([...open.values()].map((w) => w.firstSeq), IN_CHUNK)) {
+    const rows = deps.sql
+      .exec(
+        `SELECT fl.rowid AS seq, fl.reservation_id, fw.kind AS window_kind, fw.billed_party
+           FROM folio_line fl JOIN folio_window fw ON fw.folio_window_id = fl.folio_window_id
+          WHERE fl.rowid IN (${seqs.map(() => '?').join(',')})`,
+        ...seqs,
+      )
+      .toArray() as Array<{ seq: number; reservation_id: string; window_kind: string; billed_party: string | null }>;
+    for (const r of rows) {
+      first.set(Number(r.seq), { reservationId: r.reservation_id, windowKind: r.window_kind, billedParty: r.billed_party });
+    }
   }
-  // A receivable posted to the city ledger for a window has left the guest ledger (see the trial balance).
-  const entries = deps.sql
-    .exec(
-      `SELECT folio_window_id, SUM(amount_minor) AS total FROM city_ledger_entry
-        WHERE kind != 'payment' AND folio_window_id IS NOT NULL AND business_date <= ?
-        GROUP BY folio_window_id`,
-      date,
-    )
-    .toArray() as Array<{ folio_window_id: string; total: number }>;
-  for (const e of entries) {
-    const cur = balances.get(e.folio_window_id);
-    if (cur) cur.balance -= Number(e.total);
+  const balances: Open[] = [...open.entries()]
+    .map(([windowId, w]) => ({ windowId, balance: w.balance, firstSeq: w.firstSeq, ...first.get(w.firstSeq)! }))
+    .sort((a, b) => a.firstSeq - b.firstSeq);
+
+  const stayById = new Map<string, StayInfo>();
+  for (const ids of chunks([...new Set(balances.map((b) => b.reservationId))], IN_CHUNK)) {
+    const stays = deps.sql
+      .exec(`${STAY_SQL} WHERE r.reservation_id IN (${ids.map(() => '?').join(',')})`, ...ids)
+      .toArray() as StayRow[];
+    for (const r of stays) stayById.set(r.reservation_id, stayOf(r));
   }
-  const open = [...balances.values()].filter((b) => b.balance !== 0);
-  if (open.length === 0) return { rows: [], totals: { balance: 0 } };
-  const stays = deps.sql.exec(`${STAY_SQL}`).toArray() as StayRow[];
-  const stayById = new Map(stays.map((r) => [r.reservation_id, stayOf(r)]));
-  const sorted = open.sort((a, b) => {
-    const sa = stayById.get(a.line.reservationId);
-    const sb = stayById.get(b.line.reservationId);
-    const ra = sa?.room ?? '￿';
-    const rb = sb?.room ?? '￿';
+  const sorted = balances.sort((a, b) => {
+    const sa = stayById.get(a.reservationId);
+    const sb = stayById.get(b.reservationId);
+    const ra = sa?.room ?? '\uffff';
+    const rb = sb?.room ?? '\uffff';
     if (ra !== rb) return ra < rb ? -1 : 1;
-    if (a.line.reservationId !== b.line.reservationId) return a.line.reservationId < b.line.reservationId ? -1 : 1;
-    return (WINDOW_RANK[a.line.windowKind] ?? 3) - (WINDOW_RANK[b.line.windowKind] ?? 3);
+    if (a.reservationId !== b.reservationId) return a.reservationId < b.reservationId ? -1 : 1;
+    return (WINDOW_RANK[a.windowKind] ?? 3) - (WINDOW_RANK[b.windowKind] ?? 3);
   });
   let total = 0;
   const rows = sorted.map((b) => {
-    const s = stayById.get(b.line.reservationId);
+    const s = stayById.get(b.reservationId);
     total += b.balance;
     return {
-      reservation: reservationConfirmation(b.line.reservationId),
+      reservation: reservationConfirmation(b.reservationId),
       guest: s?.guestRef ?? null,
       room: s?.room ?? null,
       status: s?.status ?? null,
-      window: windowWord(b.line.windowKind, b.line.billedParty),
+      window: windowWord(b.windowKind, b.billedParty),
       balance: b.balance,
     };
   });
@@ -1352,35 +1715,35 @@ export function readCashierReport(
       built = buildCashierSummary(deps, range);
       break;
     case 'cashier_audit':
-      built = buildCashierAudit(deps, loadLedger(deps), {
+      built = buildCashierAudit(deps, {
         ...range,
         ...(params.tender ? { tender: params.tender } : {}),
         ...(params.cashier ? { cashier: params.cashier } : {}),
       });
       break;
     case 'cashier_corrections':
-      built = buildCorrections(deps, loadLedger(deps), range);
+      built = buildCorrections(deps, range);
       break;
     case 'cashier_deposit_activity':
-      built = buildDepositActivity(deps, loadLedger(deps), range);
+      built = buildDepositActivity(deps, loadLedgerForDates(deps, range.from, range.to), range);
       break;
     case 'cashier_deposit_ledger':
       built = buildDepositLedger(deps, date);
       break;
     case 'cashier_detailed_folio':
-      built = buildDetailedFolio(deps, loadLedger(deps), params.reservationId ?? '');
+      built = buildDetailedFolio(deps, loadLedgerForReservation(deps, params.reservationId ?? ''), params.reservationId ?? '');
       break;
     case 'cashier_open_folio_register':
       built = buildOpenFolioRegister(deps, date);
       break;
     case 'cashier_tax_report':
-      built = buildTaxReport(deps, loadLedger(deps), range);
+      built = buildTaxReport(deps, loadLedgerForDates(deps, range.from, range.to), range);
       break;
     case 'cashier_trial_balance':
-      built = buildTrialBalance(deps, loadLedger(deps), range);
+      built = buildTrialBalance(deps, loadLedgerForDates(deps, range.from, range.to), range);
       break;
     case 'cashier_guest_trial_balance':
-      built = buildGuestTrialBalance(deps, loadLedger(deps), date);
+      built = buildGuestTrialBalance(deps, date);
       break;
     default:
       return { ok: false, error: NOT_FOUND };

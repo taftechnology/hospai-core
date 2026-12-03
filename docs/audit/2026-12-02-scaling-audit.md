@@ -114,6 +114,14 @@ Every cashier report — including the single-reservation folio view — calls `
 
 **Fix.** Filter by the report's date range or reservation in SQL. Keep the "tax child sits on the parent's date" rule by joining on `tax_of`, as in G1.
 
+**Status: fixed in the commit that adds this line.** Each cashier report now reads only its range, date or reservation (`cashier-report.ts`):
+
+- Range reports use `loadLedgerForDates`; the detailed folio uses `loadLedgerForReservation`; payments, shifts and stays are fetched by id.
+- Opening and as-of balances (trial balance, guest trial balance, open-folio register) come from `sumLedgerBefore`: SQL sums every line whose date is certain, and only no-business-date lines within two days of the boundary come back to be dated in JS.
+- Cashier audit and corrections read audit rows in the padded instant window, or whose entity is a line in range or its payment. For those payments they load every capture, refund line and refund audit row, so the n-th-refund pairing is unchanged.
+
+Measured in `test/cashier-report-scale.spec.ts` (3,000 old lines, 1,000 old payments and audit rows, 500 old city-ledger entries; a recent four-day range): rows materialised fell from 6,597–8,985 per report to 17–87. `test/cashier-report-bounded.spec.ts` pins 274 outputs per time zone (Kolkata, Los Angeles, UTC), captured from the old full-ledger code; `test/ledger-sum-before.spec.ts` checks `sumLedgerBefore` against the full ledger. Still open: `folio_line` and `audit_log` are still scanned inside SQLite (no `business_date`, `reservation_id`, `payment_id`, `command_id` or `entity_id` index yet) — that is G4.
+
 ### G3. No retention on idempotency, outbox, or audit log
 
 There is no `DELETE FROM idempotency`, `DELETE FROM outbox`, or `DELETE FROM audit_log` anywhere outside tests.

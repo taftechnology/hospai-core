@@ -53,7 +53,7 @@ Same ground rules as the 2026-09-04 brief, plus:
 
 ### P0. `ensurePlatformSchema` runs ~140 sequential D1 statements on every cold isolate
 
-**Status: fixed in `779e8c7`.** The routine first checks `d1_migrations` for `PLATFORM_D1_MIGRATION_HEAD` and returns after that one statement when it is there; `check:ddl` fails when the constant is not the newest file in `migrations/d1-platform`. Staging had all 11 files recorded on 2026-12-02. Characterization spec: `apps/pms-core/test/platform-schema-fast-path.spec.ts` (144 statements before, 1 after). Not yet re-timed on staging.
+**Status: fixed in `779e8c7`.** The routine first checks `d1_migrations` for `PLATFORM_D1_MIGRATION_HEAD` and returns after that one statement when it is there; `check:ddl` fails when the constant is not the newest file in `migrations/d1-platform`. Staging had all 11 files recorded on 2026-12-02. Characterization spec: `apps/pms-core/test/platform-schema-fast-path.spec.ts` (144 statements before, 1 after). Measured on staging (deploy run 47036553739, 2026-12-03, against run 46769894158 the day before): smoke step 1 `POST /v1/orgs` 11.6 s → 1.4 s, step 2 create property 11.7 s → 3.1 s, step 3 room types 9.6 s → 0.4 s, whole smoke 39 s → 11 s. The remaining 3 s on step 2 is the new PropertyDO running its own migrations, which is expected once per hotel.
 
 **Site:** `apps/pms-core/src/registry.ts:24`. Called from 21 places in `registry.ts` (first at `:87`, inside `assertTenantActive`) and from `ops-platform.ts`, `ops-health-sweep.ts`, `ops-copy.ts`, `ops-restore.ts`, `purge-certificate.ts`, `user-org-index.ts`.
 

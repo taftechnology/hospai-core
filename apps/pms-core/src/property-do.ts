@@ -574,11 +574,14 @@ import {
   type RevenueSnapshot,
 } from './audit-report.js';
 import {
-  loadLedger,
+  loadLedgerForDates,
   loadPayments,
+  paymentIdsOf,
   readCashierReport,
   tenderOfLine,
   type CashierReportResult,
+  type Ledger,
+  type PaymentInfo,
 } from './cashier-report.js';
 import {
   advanceWindowIds,
@@ -5379,10 +5382,10 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     // One ledger load shared by the revenue tax rows and the tender attribution. A tax
     // child line is stored without a business date: it sits on its parent's date (the rule every
     // cashier report uses), so the revenue figures take it from there.
-    const ledger = loadLedger({
-      sql: this.ctx.storage.sql,
-      dateOfInstant: (ms) => this.closedAtBusinessDateSync(ms),
-    });
+    // Only this date's lines (plus the lines they point to) are loaded, once, and shared with the journal.
+    const dateOfInstant = this.calendarDateFormatterSync();
+    const ledger = loadLedgerForDates({ sql: this.ctx.storage.sql, dateOfInstant }, businessDate, businessDate);
+    const paymentInfo = loadPayments({ sql: this.ctx.storage.sql }, paymentIdsOf(ledger));
     const revenueRows = this.ctx.storage.sql
       .exec(
         `SELECT charge_code, source, COALESCE(SUM(ledger_amount_minor), 0) AS total
@@ -5449,7 +5452,6 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     }>;
     // A refund or chargeback line carries no payment id: it belongs to the tender of the payment it
     // returns (the journal's rule, shared through `tenderOfLine`).
-    const paymentInfo = loadPayments({ sql: this.ctx.storage.sql });
     const tenderOfRow = (r: { folio_line_id: string; tender_type: string | null }): string | null => {
       if (r.tender_type) return r.tender_type;
       const line = ledger.byId.get(r.folio_line_id);
@@ -5498,7 +5500,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
         }),
       ),
     });
-    this.prepareJournal(businessDate);
+    this.prepareJournal(businessDate, ledger, paymentInfo, dateOfInstant);
     if (this.snapshotFailureAfterPutForTest) {
       throw new Error(this.snapshotFailureAfterPutForTest);
     }
@@ -5508,7 +5510,12 @@ export class PropertyDO extends DurableObject<PmsEnv> {
    * R4.12: the day's accounting journal, from the same folio ledger the cashier reports read. A
    * failure leaves the date "not recorded" in the export; it never halts the audit or the day stats.
    */
-  private prepareJournal(businessDate: string): void {
+  private prepareJournal(
+    businessDate: string,
+    ledger: Ledger,
+    payments: ReadonlyMap<string, PaymentInfo>,
+    dateOfInstant: (ms: number) => string,
+  ): void {
     this.pendingJournal.delete(businessDate);
     try {
       if (this.journalFailureForTest) throw new Error(this.journalFailureForTest);
@@ -5525,7 +5532,9 @@ export class PropertyDO extends DurableObject<PmsEnv> {
           sql: this.ctx.storage.sql,
           businessDate,
           currency,
-          dateOfInstant: (ms) => this.closedAtBusinessDateSync(ms),
+          dateOfInstant,
+          ledger,
+          payments,
           advanceClosingMinor: advanceClosing,
           previousAdvanceClosingMinor: previousAdvanceClosingMinor(this.ctx.storage.sql, businessDate),
         }),
@@ -31629,14 +31638,23 @@ export class PropertyDO extends DurableObject<PmsEnv> {
 
   /** The calendar date at `ms` in the property's stored time zone (UTC when unset or blank). */
   private propertyCalendarDateSync(ms: number): string {
+    return this.calendarDateFormatterSync()(ms);
+  }
+
+  /**
+   * The calendar date of an instant in the property's stored time zone (UTC when unset or blank),
+   * with the zone read and the `Intl.DateTimeFormat` built once: hand it to a loop over many lines.
+   */
+  private calendarDateFormatterSync(): (ms: number) => string {
     // `||`, not `??`: Intl throws on '', and a broadcast runs inside the write's transaction.
     const timeZone = this.readStoredTimeZoneSync() || 'UTC';
-    return new Intl.DateTimeFormat('en-CA', {
+    const format = new Intl.DateTimeFormat('en-CA', {
       timeZone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-    }).format(new Date(ms));
+    });
+    return (ms) => format.format(new Date(ms));
   }
 
   /**

@@ -89,6 +89,8 @@ Staging `hospai-platform-staging` reports replication disabled. Enabling it requ
 
 ### G1. Night audit loads every folio line ever posted, twice, outside the try/catch
 
+**Status: fixed (fixes 1–3) in the commit that adds this line.** SNAPSHOT_REPORTS loads one ledger with `loadLedgerForDates(businessDate, businessDate)` (`cashier-report.ts`): the date's lines plus the lines they point to through `tax_of` / `split_of`, and only the payments those lines name. It passes both to `prepareJournal`, and builds the date formatter once. Measured in `test/night-audit-ledger-scale.spec.ts`: with 3,000 old lines the step used to materialise 6,012 folio_line rows; it now materialises 8, and the stored journal equals the one built from the full ledger. `test/ledger-for-dates.spec.ts` checks the day ledger against the full one (three time zones, tax children, reversals, 3-hop refunds). Still open: the candidate query scans `folio_line` in SQLite until G4's `business_date` index lands, and the snapshot still runs before the try/catch (a halt-policy change needs its own spec rewrite).
+
 **Sites:**
 
 - `apps/pms-core/src/property-do.ts:5382` — the audit snapshot calls `loadLedger` (all lines).

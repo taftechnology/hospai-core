@@ -117,36 +117,34 @@ const REVERSAL_SOURCES = new Set(['SPLIT_REVERSAL', 'TRANSFER_REVERSAL']);
 /** What the ledger load needs from the caller: the report deps, or the night audit's own reads. */
 export type LedgerDeps = Pick<CashierReportDeps, 'sql' | 'dateOfInstant'>;
 
-/** Every folio line, each with its report date and tax flag: the one ledger every report and the journal read. */
-export function loadLedger(deps: LedgerDeps): Ledger {
-  const raw = deps.sql
-    .exec(
-      `SELECT fl.rowid AS seq, fl.folio_line_id, fl.folio_window_id, fw.kind AS window_kind,
+const LEDGER_SELECT = `SELECT fl.rowid AS seq, fl.folio_line_id, fl.folio_window_id, fw.kind AS window_kind,
               fw.billed_party, fl.reservation_id, fl.charge_code, fl.ledger_amount_minor,
               fl.source, fl.business_date, fl.created_at, fl.payment_id, fl.tax_of, fl.split_of,
               fl.external_reference
          FROM folio_line fl
-         JOIN folio_window fw ON fw.folio_window_id = fl.folio_window_id
-        ORDER BY fl.rowid`,
-    )
-    .toArray() as Array<{
-    seq: number;
-    folio_line_id: string;
-    folio_window_id: string;
-    window_kind: string;
-    billed_party: string | null;
-    reservation_id: string;
-    charge_code: string;
-    ledger_amount_minor: number;
-    source: string | null;
-    business_date: string | null;
-    created_at: number;
-    payment_id: string | null;
-    tax_of: string | null;
-    split_of: string | null;
-    external_reference: string | null;
-  }>;
-  const lines: Line[] = raw.map((r) => ({
+         JOIN folio_window fw ON fw.folio_window_id = fl.folio_window_id`;
+
+type RawLine = {
+  seq: number;
+  folio_line_id: string;
+  folio_window_id: string;
+  window_kind: string;
+  billed_party: string | null;
+  reservation_id: string;
+  charge_code: string;
+  ledger_amount_minor: number;
+  source: string | null;
+  business_date: string | null;
+  created_at: number;
+  payment_id: string | null;
+  tax_of: string | null;
+  split_of: string | null;
+  external_reference: string | null;
+};
+
+/** One `LEDGER_SELECT` row as a line, its date and tax flag not yet set. */
+function toLine(r: RawLine): Line {
+  return {
     seq: Number(r.seq),
     id: r.folio_line_id,
     windowId: r.folio_window_id,
@@ -164,8 +162,14 @@ export function loadLedger(deps: LedgerDeps): Ledger {
     externalReference: r.external_reference,
     date: '',
     tax: false,
-  }));
-  const byId = new Map(lines.map((l) => [l.id, l]));
+  };
+}
+
+/**
+ * Sets `tax` and `date` on `lines` (in rowid order), looking other lines up in `byId`. The one
+ * rule set behind `loadLedger` and `loadLedgerForDates`.
+ */
+function stampLines(lines: Line[], byId: ReadonlyMap<string, Line>, dateOfInstant: (ms: number) => string): void {
   // A tax line is a tax child, or the reversal (split / transfer) of one.
   for (const l of lines) {
     l.tax =
@@ -176,7 +180,7 @@ export function loadLedger(deps: LedgerDeps): Ledger {
         byId.get(l.splitOf)?.taxOf != null);
   }
   for (const l of lines) {
-    l.date = l.businessDate ?? deps.dateOfInstant(l.createdAt);
+    l.date = l.businessDate ?? dateOfInstant(l.createdAt);
   }
   // Tax children sit on their parent's date, as the folio screen shows them.
   for (const l of lines) {
@@ -184,7 +188,90 @@ export function loadLedger(deps: LedgerDeps): Ledger {
     const parent = byId.get(l.taxOf);
     if (parent && l.businessDate == null) l.date = parent.date;
   }
+}
+
+/** Every folio line, each with its report date and tax flag: the one ledger every report and the journal read. */
+export function loadLedger(deps: LedgerDeps): Ledger {
+  const raw = deps.sql.exec(`${LEDGER_SELECT} ORDER BY fl.rowid`).toArray() as RawLine[];
+  const lines = raw.map(toLine);
+  const byId = new Map(lines.map((l) => [l.id, l]));
+  stampLines(lines, byId, deps.dateOfInstant);
   return { lines, byId };
+}
+
+/** Bound parameters per statement stay well under the SQLite limit the Durable Object enforces (100). */
+const IN_CHUNK = 90;
+/** Rounds of "fetch the lines the loaded lines point to"; a tender chain is three hops. */
+const REFERENCE_ROUNDS = 5;
+const DAY_MS = 86_400_000;
+
+function chunks<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/**
+ * The ledger for the report dates `from`..`to` (inclusive): `lines` are exactly the lines `loadLedger`
+ * would give a `date` in that range, same order, same `date` and `tax`. `byId` also holds the lines
+ * they point to through `tax_of` and `split_of` (the tax flag, a tax child's date and the three-hop
+ * tender lookup need them); those are never in `lines`.
+ *
+ * Candidates are picked in SQL: a business date in range, or no business date and a `created_at`
+ * inside the range padded by the widest time-zone offset, or a no-business-date tax child of such a
+ * line. The exact `date` test then runs in JS, so the padding only has to be wide enough.
+ */
+export function loadLedgerForDates(deps: LedgerDeps, from: string, to: string): Ledger {
+  const lo = Date.parse(`${from}T00:00:00Z`) - 2 * DAY_MS;
+  const hi = Date.parse(`${to}T00:00:00Z`) + 3 * DAY_MS;
+  const inRange = (alias: string) =>
+    `(${alias}.business_date BETWEEN ? AND ? OR (${alias}.business_date IS NULL AND ${alias}.created_at >= ? AND ${alias}.created_at < ?))`;
+  const raw = deps.sql
+    .exec(
+      `${LEDGER_SELECT}
+        WHERE ${inRange('fl')}
+           OR (fl.business_date IS NULL AND fl.tax_of IN (SELECT p.folio_line_id FROM folio_line p WHERE ${inRange('p')}))
+        ORDER BY fl.rowid`,
+      from,
+      to,
+      lo,
+      hi,
+      from,
+      to,
+      lo,
+      hi,
+    )
+    .toArray() as RawLine[];
+  const byId = new Map<string, Line>();
+  for (const r of raw) byId.set(r.folio_line_id, toLine(r));
+
+  const requested = new Set<string>();
+  let frontier: Line[] = [...byId.values()];
+  for (let round = 0; round < REFERENCE_ROUNDS && frontier.length > 0; round++) {
+    const missing = new Set<string>();
+    for (const l of frontier) {
+      for (const ref of [l.taxOf, l.splitOf]) {
+        if (ref != null && !byId.has(ref) && !requested.has(ref)) missing.add(ref);
+      }
+    }
+    if (missing.size === 0) break;
+    for (const id of missing) requested.add(id);
+    frontier = [];
+    for (const ids of chunks([...missing], IN_CHUNK)) {
+      const rows = deps.sql
+        .exec(`${LEDGER_SELECT} WHERE fl.folio_line_id IN (${ids.map(() => '?').join(',')})`, ...ids)
+        .toArray() as RawLine[];
+      for (const r of rows) {
+        const line = toLine(r);
+        byId.set(line.id, line);
+        frontier.push(line);
+      }
+    }
+  }
+
+  const loaded = [...byId.values()].sort((a, b) => a.seq - b.seq);
+  stampLines(loaded, byId, deps.dateOfInstant);
+  return { lines: loaded.filter((l) => l.date >= from && l.date <= to), byId };
 }
 
 /**
@@ -244,13 +331,30 @@ export type PaymentInfo = {
   externalReference: string | null;
 };
 
-export function loadPayments(deps: Pick<CashierReportDeps, 'sql'>): Map<string, PaymentInfo> {
-  const rows = deps.sql
-    .exec(
-      `SELECT payment_id, reservation_id, amount_minor, currency, tender_type, shift_id, external_reference
-         FROM payment`,
-    )
-    .toArray() as Array<{
+/** The payment ids on the ledger's lines (the lines `tenderOfLine` can reach). */
+export function paymentIdsOf(ledger: Ledger): string[] {
+  const ids = new Set<string>();
+  for (const l of ledger.byId.values()) if (l.paymentId) ids.add(l.paymentId);
+  return [...ids];
+}
+
+/** Payments, all of them or (with `paymentIds`) just those ids. */
+export function loadPayments(
+  deps: Pick<CashierReportDeps, 'sql'>,
+  paymentIds?: Iterable<string>,
+): Map<string, PaymentInfo> {
+  const select = `SELECT payment_id, reservation_id, amount_minor, currency, tender_type, shift_id, external_reference
+         FROM payment`;
+  let found: unknown[];
+  if (paymentIds === undefined) {
+    found = deps.sql.exec(select).toArray();
+  } else {
+    found = [];
+    for (const ids of chunks([...new Set(paymentIds)], IN_CHUNK)) {
+      found.push(...deps.sql.exec(`${select} WHERE payment_id IN (${ids.map(() => '?').join(',')})`, ...ids).toArray());
+    }
+  }
+  const rows = found as Array<{
     payment_id: string;
     reservation_id: string;
     amount_minor: number;

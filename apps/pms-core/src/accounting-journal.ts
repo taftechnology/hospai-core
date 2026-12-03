@@ -14,7 +14,15 @@ import {
   type AccountingJournalResponse,
   type AccountingLedgerMap,
 } from '@hospai/contracts';
-import { loadLedger, loadPayments, movementColumn, tenderOfLine, type Ledger, type Line } from './cashier-report.js';
+import {
+  loadLedger,
+  loadPayments,
+  movementColumn,
+  tenderOfLine,
+  type Ledger,
+  type Line,
+  type PaymentInfo,
+} from './cashier-report.js';
 
 /**
  * Accounting journal, Part A (R4.12). One snapshot per closed business date, built at night-audit
@@ -50,6 +58,8 @@ export type JournalInput = {
   previousAdvanceClosingMinor: number;
   /** Lets a caller that already loaded the ledger share it. */
   ledger?: Ledger;
+  /** The payments `ledger` points to, when the caller loaded only those. Default: every payment. */
+  payments?: ReadonlyMap<string, PaymentInfo>;
 };
 
 /** City-ledger entries dated `date`: receivables (charge and adjustment) and settlements (payment). */
@@ -75,7 +85,7 @@ export function readCityLedgerDay(sql: SqlStorageLike, date: string): { receivab
  */
 export function buildJournalSnapshot(input: JournalInput): JournalSnapshot {
   const ledger = input.ledger ?? loadLedger({ sql: input.sql, dateOfInstant: input.dateOfInstant });
-  const payments = loadPayments({ sql: input.sql });
+  const payments = input.payments ?? loadPayments({ sql: input.sql });
   const signed = new Map<string, number>();
   const add = (key: string, amount: number) => signed.set(key, (signed.get(key) ?? 0) + amount);
 

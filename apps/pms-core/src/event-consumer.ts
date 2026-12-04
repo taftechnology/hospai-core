@@ -7,8 +7,9 @@ import { ensurePurgeWorkflowInstance } from './purge-workflow-create.js';
 import { resolvePropertyFromRegistry } from './provision.js';
 
 /**
- * Must remain ≥ idempotency retention when a purge policy exists.
- * Today idempotency rows are never purged; this TTL is advisory dedupe only.
+ * Must remain ≥ `IDEMPOTENCY_RETENTION_MS` (7 days, `@hospai/do-runtime` retention sweep, G3): the
+ * KV seen-key must outlive the DO idempotency row, or a late redelivery would find neither.
+ * `test/retention.spec.ts` pins the inequality.
  */
 export const DEDUPE_TTL_SEC = 30 * 24 * 60 * 60;
 

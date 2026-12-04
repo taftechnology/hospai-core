@@ -89,7 +89,7 @@ Every producer assigns `eventId: crypto.randomUUID()` on each append. The `UNIQU
 
 Exactly-once **production** is bounded by **`runIdempotent` + idempotency record lifetime**, not by `event_id UNIQUE` or Queue retry windows.
 
-**Consumer dedupe TTL** must track **producer idempotency retention**, not an arbitrary constant. Today there is no idempotency purge (`DELETE FROM idempotency` does not exist), so records live for the life of the DO and the guarantee is total — but unbounded growth against the 10 GB cap. When a purge lands (natural housekeeping), a command replayed after expiry emits a new `event_id` for the same logical event; consumer dedupe keyed only on `event_id` will **not** catch it. Write the dependency now: **consumer seen-TTL ≥ idempotency retention policy**, updated together.
+**Consumer dedupe TTL** must track **producer idempotency retention**, not an arbitrary constant. The idempotency purge landed with scaling audit G3 (2026-12-03: `sweepRetentionSync`, 7 days, `IDEMPOTENCY_RETENTION_MS`); before it, records lived for the life of the DO. A command replayed after expiry emits a new `event_id` for the same logical event; consumer dedupe keyed only on `event_id` will **not** catch it. Write the dependency now: **consumer seen-TTL ≥ idempotency retention policy**, updated together.
 
 ## §1 — Producer ack semantics (DO → Queue)
 

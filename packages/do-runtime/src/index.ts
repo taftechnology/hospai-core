@@ -287,3 +287,16 @@ export {
   runIdempotent,
   scopeIdempotencyKey,
 } from './idempotency.js';
+
+export {
+  IDEMPOTENCY_RETENTION_MS,
+  OUTBOX_ACKED_RETENTION_MS,
+  RETENTION_SWEEP_INTERVAL_MS,
+  RETENTION_BACKLOG_DELAY_MS,
+  RETENTION_BATCH_SIZE,
+  RETENTION_MAX_BATCHES,
+  sweepRetentionSync,
+  nextRetentionRunAt,
+  type RetentionSweepResult,
+  type RetentionSweepOptions,
+} from './retention.js';

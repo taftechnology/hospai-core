@@ -96,6 +96,9 @@ import {
   toQueueBatchEntry,
   OUTBOX_BACKLOG_DELAY_MS,
   OUTBOX_SWEEP_INTERVAL_MS,
+  RETENTION_BACKLOG_DELAY_MS,
+  nextRetentionRunAt,
+  sweepRetentionSync,
   type OutboxRow,
 } from '@hospai/do-runtime';
 import {
@@ -707,6 +710,7 @@ export class OrgDO extends DurableObject<PmsEnv> {
       orgId,
     );
     await this.ensureOutboxScheduleIfAbsent();
+    await this.ensureRetentionScheduleIfAbsent();
   }
 
   async getSchemaVersion(): Promise<number> {
@@ -723,6 +727,16 @@ export class OrgDO extends DurableObject<PmsEnv> {
       .toArray() as Array<{ one: number }>;
     if (rows.length > 0) return;
     this.scheduler.upsertSchedule('outbox', Date.now() + OUTBOX_SWEEP_INTERVAL_MS);
+    await this.scheduler.armFromTable();
+  }
+
+  /** G3 retention schedule — idempotent; first run one backlog delay out, then daily. */
+  async ensureRetentionScheduleIfAbsent(): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec(`SELECT 1 AS one FROM alarm_schedule WHERE name = 'retention' LIMIT 1`)
+      .toArray() as Array<{ one: number }>;
+    if (rows.length > 0) return;
+    this.scheduler.upsertSchedule('retention', Date.now() + RETENTION_BACKLOG_DELAY_MS);
     await this.scheduler.armFromTable();
   }
 
@@ -830,6 +844,7 @@ export class OrgDO extends DurableObject<PmsEnv> {
   }
 
   async alarm(): Promise<void> {
+    await this.ensureRetentionScheduleIfAbsent();
     await this.scheduler.run({
       outbox: async () => {
         await runOutboxAlarmStep(
@@ -837,6 +852,11 @@ export class OrgDO extends DurableObject<PmsEnv> {
           () => this.flushOutboxToQueue(),
           (flushed, backlog) => this.rescheduleOutboxAfterFlush(flushed, backlog),
         );
+      },
+      retention: async () => {
+        const now = Date.now();
+        const result = sweepRetentionSync(this.ctx.storage.sql, now);
+        this.scheduler.upsertSchedule('retention', nextRetentionRunAt(now, result.more));
       },
     });
   }

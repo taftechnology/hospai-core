@@ -337,14 +337,16 @@ export class PropertyDO extends DurableObject<Env> {
 
 **Sizing:** A 200-room property generating ~30k reservations/year with folio detail sits in
 the low hundreds of MB/year. The 10GB ceiling is years away. The 10 GB cap sizing assumes
-the folio/reservation working set; **idempotency**, **outbox**, and **audit_log** grow until
-retention (§10.1) and archival land.
+the folio/reservation working set; **audit_log** and folio history grow until archival lands.
+**Idempotency** and acked **outbox** rows are swept after 7 days (§10.1, scaling audit G3), so
+they no longer grow with the life of the DO. Scaling audit G3 estimates 0.7–2 GB/year for a
+200-room hotel before that sweep, so treat "low hundreds of MB/year" as optimistic until measured.
 
 **Archival rule (planned, not implemented in Phase 1):** After a fiscal year closes and
 night-audit confirms, closed folios and checked-out reservations are intended to project to
 R2/Iceberg; the PropertyDO would hold only the current year + open stays. Shares the deferred
-purge track with idempotency/outbox retention (§10.1). This keeps the DO fast and the warehouse
-queryable once implemented.
+purge track for the audit log (scaling audit G3b, needs a spec; idempotency/outbox retention already
+landed, §10.1). This keeps the DO fast and the warehouse queryable once implemented.
 
 ### 4.2 Priority lanes — *the cost of single-threading*
 
@@ -1983,11 +1985,17 @@ state, no leased-key protocol — this is one of the concrete payoffs of §4.1.
 The idempotency key does not make delivery exactly-once and is not a substitute for consumer
 dedupe. It guarantees the event is *produced* once; the bus may still *deliver* it twice.
 
-**Scope and retention.** Keys are scoped `(property_id, key)`. The **target** retention
-policy is 7 days — long enough to cover OTA connectors that retry for days. The sweep is
-**not yet implemented** ([queues consumer design](docs/superpowers/specs/2026-07-28-queues-consumer-design.md));
-records currently persist for the life of the DO. Consumer dedupe already honours
-`DEDUPE_TTL_SEC ≥ retention`. Provisional commands replayed out of degraded mode (§4.6) use
+**Scope and retention.** Keys are scoped `(property_id, key)`. Retention is 7 days
+(`IDEMPOTENCY_RETENTION_MS`) — long enough to cover OTA connectors that retry for days. A
+`retention` alarm schedule on both PropertyDO and OrgDO runs `sweepRetentionSync`
+(`packages/do-runtime/src/retention.ts`) about once a day: it deletes idempotency rows older than
+7 days and **acked** outbox rows older than 7 days, 500 rows per statement and at most 20
+statements per table per run, and re-arms a minute later while a backlog remains and the run deleted something (a stuck queue's unacked rows never trigger the fast loop). Unacked outbox
+rows are never deleted, and `outbox.seq` is AUTOINCREMENT so the counter survives. A retry after
+the window runs as a new command, so a route must not depend on a replay older than 7 days (the
+system-key audit is in the G3 note of the scaling audit). Consumer dedupe honours
+`DEDUPE_TTL_SEC ≥ retention` (30 days against 7; `test/retention.spec.ts` pins it). `audit_log`
+is not swept (G3b). Provisional commands replayed out of degraded mode (§4.6) use
 this same store, which is what makes replay and live retry converge on one dedupe path rather
 than two.
 

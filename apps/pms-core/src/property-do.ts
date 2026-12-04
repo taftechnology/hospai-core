@@ -482,6 +482,9 @@ import {
   toQueueBatchEntry,
   OUTBOX_BACKLOG_DELAY_MS,
   OUTBOX_SWEEP_INTERVAL_MS,
+  RETENTION_BACKLOG_DELAY_MS,
+  nextRetentionRunAt,
+  sweepRetentionSync,
   type OutboxRow,
   type SqlStorageLike,
 } from '@hospai/do-runtime';
@@ -3137,6 +3140,19 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     await this.scheduler.armFromTable();
   }
 
+  /**
+   * G3 retention schedule — idempotent. First run is one backlog delay out, so a DO that has grown
+   * unbounded history starts draining soon after its first wake; later runs are daily.
+   */
+  async ensureRetentionScheduleIfAbsent(): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec(`SELECT 1 AS one FROM alarm_schedule WHERE name = 'retention' LIMIT 1`)
+      .toArray() as Array<{ one: number }>;
+    if (rows.length > 0) return;
+    this.scheduler.upsertSchedule('retention', Date.now() + RETENTION_BACKLOG_DELAY_MS);
+    await this.scheduler.armFromTable();
+  }
+
   private rescheduleOutboxAfterFlush(flushed: number, backlog: boolean): void {
     const delay =
       flushed === 0 ? OUTBOX_SWEEP_INTERVAL_MS : backlog ? OUTBOX_BACKLOG_DELAY_MS : OUTBOX_SWEEP_INTERVAL_MS;
@@ -3340,6 +3356,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
    */
   async alarm(): Promise<void> {
     await this.ensureAuthHoldLapseScheduleIfAbsent();
+    await this.ensureRetentionScheduleIfAbsent();
     await this.scheduler.run({
       outbox: async () => {
         await runOutboxAlarmStep(
@@ -3381,6 +3398,12 @@ export class PropertyDO extends DurableObject<PmsEnv> {
       'auth-hold-lapse': async () => {
         await this.runAuthHoldLapseSync();
         this.scheduler.upsertSchedule('auth-hold-lapse', Date.now() + AUTH_HOLD_LAPSE_SWEEP_INTERVAL_MS);
+      },
+      // G3: pure SQL on this DO's own tables — runs the same on a halted or unprovisioned DO.
+      retention: async () => {
+        const now = Date.now();
+        const result = sweepRetentionSync(this.ctx.storage.sql, now);
+        this.scheduler.upsertSchedule('retention', nextRetentionRunAt(now, result.more));
       },
     });
   }

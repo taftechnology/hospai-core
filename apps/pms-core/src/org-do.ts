@@ -384,6 +384,17 @@ const OPERATIONAL_CONFIG_ALLOWLIST = ['pms.property.sources', 'pms.property.mark
 /** Org-wide operational_config rows. Never returned by listOperationalConfig. */
 const ORG_CONFIG_ROW = '*';
 
+/**
+ * `__meta` row holding the one-off blind-index backfill (scaling audit G4, part 2): `'done'`, or the
+ * `guest.rowid` the backfill has examined up to. Absent means it has not started.
+ */
+const GUEST_BLIND_INDEX_BACKFILL_META_KEY = 'guest_blind_index_backfill';
+const BLIND_INDEX_BACKFILL_DONE = 'done';
+/** Guests examined per request while the backfill runs; the cursor moves on whether or not they were readable. */
+const BLIND_INDEX_BACKFILL_WINDOW = 500;
+/** Guests decrypted and hashed per request while the backfill runs (what the old per-request scan did). */
+const BLIND_INDEX_BACKFILL_PROCESS_CAP = 25;
+
 /** Fixed inventory for purge VERIFY — the DO SQLite authorizer rejects dynamic table identifiers (SQLITE_AUTH); same pattern as PropertyDO. */
 const ORG_PURGE_INVENTORY_TABLES = [
   'alarm_schedule',
@@ -461,6 +472,8 @@ function parseNamedListOrThrow(value: unknown) {
 export class OrgDO extends DurableObject<PmsEnv> {
   private vaultPromise: Promise<PiiVault> | null = null;
   private blindIndexKeyPromise: Promise<CryptoKey> | null = null;
+  /** Memo of the `done` meta row: once true, list and search never look at it again. */
+  private guestBlindIndexBackfillDone = false;
   private legalKeyPromise: Promise<CryptoKey> | null = null;
   private readonly entitlementCache = new EntitlementDoCache();
   private readonly scheduler: AlarmScheduler;
@@ -662,39 +675,89 @@ export class OrgDO extends DurableObject<PmsEnv> {
     return rows;
   }
 
-  private async ensureGuestBlindIndex(scope: string | 'missing'): Promise<void> {
-    const rows =
-      scope === 'missing'
-        ? (this.ctx.storage.sql
-            .exec(
-              `SELECT guest_id FROM guest
-               WHERE erased_at IS NULL
-                 AND guest_id NOT IN (SELECT DISTINCT guest_id FROM guest_blind_index)
-               LIMIT 25`,
-            )
-            .toArray() as Array<{ guest_id: string }>)
-        : (this.ctx.storage.sql
-            .exec(
-              `SELECT guest_id FROM guest
-               WHERE erased_at IS NULL
-                 AND guest_id = ?
-                 AND guest_id NOT IN (SELECT DISTINCT guest_id FROM guest_blind_index)
-               LIMIT 25`,
-              scope,
-            )
-            .toArray() as Array<{ guest_id: string }>);
-
-    if (rows.length === 0) return;
-    const key = await this.blindIndexKey();
-    for (const row of rows) {
-      const entry = await this.readGuestEntry(row.guest_id);
-      if (!entry.ok) continue;
-      if (entry.erased) continue;
-      const hashes = await blindIndexRows(key, entry.profile);
-      this.ctx.storage.transactionSync(() => {
-        this.replaceGuestBlindIndexSync(row.guest_id, hashes);
-      });
+  /**
+   * One-off backfill of blind-index rows for guests created before the index existed. Every write
+   * path keeps the index itself (create and update replace the rows, erase and `clearGuestProfileBlobs`
+   * delete them), so a guest created now never needs this. The backfill walks `guest` by rowid from a
+   * persisted cursor, decrypting at most `BLIND_INDEX_BACKFILL_PROCESS_CAP` unindexed guests and
+   * examining at most `BLIND_INDEX_BACKFILL_WINDOW` per request, and stores `done` when it reaches the
+   * end of the table. After that, list and search read one memoised flag and nothing else. A guest the
+   * walk has passed is not looked at again: one whose profile has nothing to index stays without rows,
+   * and one whose profile cannot be decrypted has nothing to index until its next update.
+   */
+  private async backfillGuestBlindIndex(): Promise<void> {
+    if (this.guestBlindIndexBackfillDone) return;
+    const metaRows = this.ctx.storage.sql
+      .exec(`SELECT value FROM __meta WHERE key = ?`, GUEST_BLIND_INDEX_BACKFILL_META_KEY)
+      .toArray() as Array<{ value: string }>;
+    const stored = metaRows[0]?.value;
+    if (stored === BLIND_INDEX_BACKFILL_DONE) {
+      this.guestBlindIndexBackfillDone = true;
+      return;
     }
+    const cursor = stored === undefined ? 0 : Number(stored);
+
+    const window = this.ctx.storage.sql
+      .exec(
+        `SELECT g.rowid AS rid, g.guest_id AS guest_id,
+                (g.erased_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM guest_blind_index bi WHERE bi.guest_id = g.guest_id)) AS missing
+           FROM guest g
+          WHERE g.rowid > ?
+          ORDER BY g.rowid
+          LIMIT ?`,
+        Number.isFinite(cursor) ? cursor : 0,
+        BLIND_INDEX_BACKFILL_WINDOW,
+      )
+      .toArray() as Array<{ rid: number; guest_id: string; missing: number }>;
+
+    let next: string = BLIND_INDEX_BACKFILL_DONE;
+    let processed = 0;
+    let key: CryptoKey | null = null;
+    for (let i = 0; i < window.length; i++) {
+      const row = window[i]!;
+      if (Number(row.missing) === 1) {
+        if (key === null) {
+          // A vault that cannot open (missing or wrong platform secret) would make every guest look
+          // undecryptable; the walk would then pass them all and store `done`, leaving legacy guests
+          // unsearchable for good. Stop without moving the cursor and try again on a later request.
+          // Only a guest whose own key is gone (shredded) is passed below.
+          try {
+            await this.vault();
+          } catch {
+            return;
+          }
+          key = await this.blindIndexKey();
+        }
+        const entry = await this.readGuestEntry(row.guest_id);
+        if (entry.ok && !entry.erased) {
+          const hashes = await blindIndexRows(key, entry.profile);
+          this.ctx.storage.transactionSync(() => {
+            this.replaceGuestBlindIndexSync(row.guest_id, hashes);
+          });
+        }
+        processed += 1;
+      }
+      const reachedCap = processed >= BLIND_INDEX_BACKFILL_PROCESS_CAP;
+      if (reachedCap || i === window.length - 1) {
+        // A full window or a full batch may leave guests behind; a short window ended the table.
+        if (reachedCap || window.length === BLIND_INDEX_BACKFILL_WINDOW) next = String(Number(row.rid));
+        break;
+      }
+    }
+
+    // Only ever forward: a concurrent request may have gone further, or finished.
+    this.ctx.storage.sql.exec(
+      `INSERT INTO __meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        WHERE __meta.value != ?
+          AND (excluded.value = ? OR CAST(excluded.value AS INTEGER) > CAST(__meta.value AS INTEGER))`,
+      GUEST_BLIND_INDEX_BACKFILL_META_KEY,
+      next,
+      BLIND_INDEX_BACKFILL_DONE,
+      BLIND_INDEX_BACKFILL_DONE,
+    );
+    if (next === BLIND_INDEX_BACKFILL_DONE) this.guestBlindIndexBackfillDone = true;
   }
 
   private getOrgIdSync(): string | null {
@@ -3409,7 +3472,7 @@ export class OrgDO extends DurableObject<PmsEnv> {
     const denied = await this.gateCoreEntitlement(orgId);
     if (denied) return denied;
 
-    await this.ensureGuestBlindIndex('missing');
+    await this.backfillGuestBlindIndex();
 
     const limit = input.limit;
     const cursor = input.cursor;
@@ -3487,7 +3550,7 @@ export class OrgDO extends DurableObject<PmsEnv> {
     const denied = await this.gateCoreEntitlement(orgId);
     if (denied) return denied;
 
-    await this.ensureGuestBlindIndex('missing');
+    await this.backfillGuestBlindIndex();
 
     const hashes = await this.hashesForSearchQuery(input.q);
     const hitIds = new Set<string>();

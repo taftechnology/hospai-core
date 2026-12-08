@@ -339,18 +339,27 @@ type BandLine = { windowId: string; ledger: number; seq: number };
  */
 function bandLinesBefore(deps: LedgerDeps, before: string, lo: number, hi: number, windowIds?: readonly string[]): BandLine[] {
   const out: BandLine[] = [];
+  // Two selects, one per way a line's instant is decided, so each can seek `folio_line_undated_idx`
+  // (G4, v60) instead of scanning every undated line: a line with no parent row, by its own instant;
+  // a tax child of an undated parent, by the parent's. Same rows as one select with an OR across the
+  // join (`COALESCE(p.created_at, fl.created_at)` is the governing instant either way).
   const run = (restriction: string, ids: readonly string[]) => {
     const rows = deps.sql
       .exec(
-        `SELECT fl.rowid AS seq, fl.folio_window_id AS w, fl.ledger_amount_minor AS amount,
-                COALESCE(p.created_at, fl.created_at) AS gov
-           ${SUM_FROM}
-          WHERE fl.business_date IS NULL
-            AND ((p.folio_line_id IS NULL AND fl.created_at >= ? AND fl.created_at < ?)
-              OR (p.folio_line_id IS NOT NULL AND p.business_date IS NULL AND p.created_at >= ? AND p.created_at < ?))
+        `SELECT fl.rowid AS seq, fl.folio_window_id AS w, fl.ledger_amount_minor AS amount, fl.created_at AS gov
+           FROM folio_line fl
+          WHERE fl.business_date IS NULL AND fl.created_at >= ? AND fl.created_at < ?
+            AND NOT EXISTS (SELECT 1 FROM folio_line p WHERE p.folio_line_id = fl.tax_of)
+            ${restriction}
+         UNION ALL
+         SELECT fl.rowid AS seq, fl.folio_window_id AS w, fl.ledger_amount_minor AS amount, p.created_at AS gov
+           FROM folio_line p JOIN folio_line fl ON fl.tax_of = p.folio_line_id
+          WHERE p.business_date IS NULL AND p.created_at >= ? AND p.created_at < ?
+            AND fl.business_date IS NULL
             ${restriction}`,
         lo,
         hi,
+        ...ids,
         lo,
         hi,
         ...ids,

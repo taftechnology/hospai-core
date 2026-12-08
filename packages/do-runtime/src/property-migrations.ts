@@ -1,4 +1,4 @@
-/** Historical Phase 0 freeze-gate statements; PROPERTY_SCHEMA_HEAD = 59. */
+/** Historical Phase 0 freeze-gate statements; PROPERTY_SCHEMA_HEAD = 60. */
 
 export const TYPE_WIDE_RATE_PLAN = '*';
 
@@ -2271,6 +2271,44 @@ export const HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS: string[] = [
 export const HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL =
   HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS.join(';\n\n') + ';\n';
 
+/**
+ * v60 — scaling audit G4, second part (2026-12-07). Each index is the shape SQLite's planner uses
+ * for a real query, measured on a seeded 3-year, 200-room hotel (60,000 stays, 380,000 folio lines,
+ * 48,000 payments, 320,000 audit rows). `docs/audit/2026-12-02-scaling-audit.md` has the plans and
+ * timings, and the candidates that were measured and dropped.
+ *
+ * - `outbox_unacked_idx`: the 30 s drain, the backlog count and the oldest-unacked read walk only
+ *   unacked rows. Partial, so the retention sweep's delete of acked rows writes no index entry.
+ * - `folio_line_business_date_idx` + `folio_line_undated_idx`: together they cover every line once
+ *   (dated, or not), so the pair costs one index entry per line. Night audit, the journal and every
+ *   cashier report ask for "this date" or "no date and this instant"; a single full index on
+ *   `business_date` made the report ledger load and `sumLedgerBefore` slower, because the planner
+ *   then picked the `IS NULL` branch over ~130,000 tax children.
+ * - `folio_line_reservation_idx`: a stay's folio, its balance at hold capture, split and transfer guards.
+ * - `reservation_checked_out_idx`: departures of a business date (partial: set only at check-out).
+ * - `reservation_live_arrival_idx`: the Room Plan window and the occupied-room count read only live
+ *   stays (pending, confirmed, checked in), not every past stay that "arrived before the window end".
+ * - `audit_log_entity_idx`: reads by `entity_id` (payment-side events of a report, exception history,
+ *   the night audit run row); `command_id` is never looked up without `at`, `entity_id` or `reservation_id`.
+ * - `payment_shift_idx`: shift close and the shift strip (partial: most payments carry no shift).
+ */
+export const SCALING_INDEXES_V60_STATEMENTS: string[] = [
+  `CREATE INDEX IF NOT EXISTS outbox_unacked_idx ON outbox (seq) WHERE acked = 0`,
+  `CREATE INDEX IF NOT EXISTS folio_line_business_date_idx
+  ON folio_line (business_date) WHERE business_date IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS folio_line_undated_idx
+  ON folio_line (created_at) WHERE business_date IS NULL`,
+  `CREATE INDEX IF NOT EXISTS folio_line_reservation_idx ON folio_line (reservation_id)`,
+  `CREATE INDEX IF NOT EXISTS reservation_checked_out_idx
+  ON reservation (checked_out_business_date) WHERE checked_out_business_date IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS reservation_live_arrival_idx
+  ON reservation (arrival_date) WHERE status IN ('pending', 'confirmed', 'checked_in')`,
+  `CREATE INDEX IF NOT EXISTS audit_log_entity_idx ON audit_log (entity_id)`,
+  `CREATE INDEX IF NOT EXISTS payment_shift_idx ON payment (shift_id) WHERE shift_id IS NOT NULL`,
+];
+
+export const SCALING_INDEXES_V60_SQL = SCALING_INDEXES_V60_STATEMENTS.join(';\n\n') + ';\n';
+
 export const PROPERTY_MIGRATIONS = [
   {
     version: 1,
@@ -2566,5 +2604,10 @@ export const PROPERTY_MIGRATIONS = [
     version: 59,
     name: 'housekeeping_assignment_by_date',
     statements: HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_STATEMENTS,
+  },
+  {
+    version: 60,
+    name: 'scaling_indexes',
+    statements: SCALING_INDEXES_V60_STATEMENTS,
   },
 ] as const;

@@ -123,6 +123,7 @@ if (process.argv.includes('--self-test')) {
   let FORM_C_V57_SQL;
   let ACCOUNTING_JOURNAL_V58_SQL;
   let HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL;
+  let SCALING_INDEXES_V60_SQL;
   let ORG_SPINE_SQL;
   let ORG_GUEST_PII_SQL;
   let ORG_ALARM_SCHEDULE_SQL;
@@ -211,6 +212,7 @@ if (process.argv.includes('--self-test')) {
       FORM_C_V57_SQL,
       ACCOUNTING_JOURNAL_V58_SQL,
       HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL,
+      SCALING_INDEXES_V60_SQL,
       ORG_SPINE_SQL,
       ORG_GUEST_PII_SQL,
       ORG_ALARM_SCHEDULE_SQL,
@@ -795,6 +797,15 @@ const doPropertyTargets = [
 
 `,
     sql: HOUSEKEEPING_ASSIGNMENT_DATE_INDEX_V59_SQL,
+  },
+  {
+    path: join(root, 'migrations/do-property/0060_scaling_indexes.sql'),
+    header: `-- PropertyDO scaling indexes (scaling audit G4, part 2) — generated from @hospai/do-runtime
+-- DO NOT EDIT BY HAND. Edit packages/do-runtime/src/property-migrations.ts
+-- Regenerate: pnpm generate:ddl
+
+`,
+    sql: SCALING_INDEXES_V60_SQL,
   },
 ];
 

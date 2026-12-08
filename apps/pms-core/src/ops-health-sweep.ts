@@ -25,6 +25,7 @@ import {
   type AlertSink,
   type FetchLike,
 } from './ops-alert-sink.js';
+import { mapPool } from './map-pool.js';
 import type { OpsHealth, PropertyDO } from './property-do.js';
 import { ensurePlatformSchema, getProperty, listLivePropertiesPage, type LivePropertyRow } from './registry.js';
 
@@ -108,20 +109,6 @@ type QueueWithMetrics = { metrics?: () => Promise<{ backlogCount: number }> };
 
 function alertKey(signal: string, id: string): string {
   return `${signal}:${id}`;
-}
-
-async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length);
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (true) {
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i]!);
-    }
-  });
-  await Promise.all(workers);
-  return out;
 }
 
 async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {

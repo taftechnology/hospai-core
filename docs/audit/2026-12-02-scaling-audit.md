@@ -244,6 +244,8 @@ All hotels in one time zone start their audit in the same minute (India is one t
 
 Sequential per-property calls. Fine for small chains; slow for large ones. **Fix:** bounded parallel fan-out (Workflow steps), keeping purge certificates per property.
 
+**Status: built 2026-12-08; deployed to staging with this change.** Inside the existing `PurgeWorkflow` steps (no step renamed or split), the per-hotel loops now run through one shared `mapPool` (`apps/pms-core/src/map-pool.ts`, also used by the health sweep) at `PURGE_PROPERTY_CONCURRENCY = 8`: `close-traffic` (tenant gate and `purging` flip), `purge-property-do-page-N`, `purge-r2`, `verify`, `certify` (`purged` flip), guest `property-do-guest-pii` and `org-do-guest-documents`. Results and certificate subjects stay in input order, and a failing hotel still fails the step after in-flight siblings settle.
+
 ### J4. Smaller items (no action until measured)
 
 - Every PropertyDO wakes every 30 s for the outbox. Cost grows linearly with hotels; acceptable until G4's outbox index lands, then re-measure.

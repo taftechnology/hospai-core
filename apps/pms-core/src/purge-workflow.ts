@@ -20,6 +20,7 @@ import {
   invoicesPrefixForProperty,
   reportsPrefixForProperty,
 } from './event-log.js';
+import { mapPool } from './map-pool.js';
 import type { OrgDO } from './org-do.js';
 import type { OrgEntitlementDO } from './org-entitlement-do.js';
 import type { PropertyDO } from './property-do.js';
@@ -44,6 +45,14 @@ export type { PurgeWorkflowParams };
 
 const ORG_PURGE_PAGE_LIMIT = 50;
 
+/**
+ * Hotels (and R2 prefixes) visited at once inside one purge/erasure step (scaling J3). Each call
+ * is one DO RPC, D1 write or R2 delete; 8 keeps a 50-hotel page to ~7 rounds without opening
+ * enough concurrent subrequests to crowd the per-invocation limit or hammer one D1 database.
+ * Results and certificate rows stay in input order; a failure still fails the step.
+ */
+export const PURGE_PROPERTY_CONCURRENCY = 8;
+
 export class HaltError extends Error {
   readonly reason: string;
   constructor(reason: string) {
@@ -51,6 +60,18 @@ export class HaltError extends Error {
     this.name = 'HaltError';
     this.reason = reason;
   }
+}
+
+/** Every R2 prefix an org purge deletes and verifies: org and hotel event logs, then per-hotel docs. */
+function allPurgeR2Prefixes(orgId: string, propertyIds: string[]): string[] {
+  return [
+    ...eventLogPrefixesForOrg(orgId, propertyIds),
+    ...propertyIds.flatMap((propertyId) => [
+      reportsPrefixForProperty(propertyId),
+      invoicesPrefixForProperty(propertyId),
+      cityLedgerStatementsPrefixForProperty(propertyId),
+    ]),
+  ];
 }
 
 function subjectsFor(params: PurgeWorkflowParams): unknown {
@@ -84,7 +105,8 @@ async function runOrgPlan(
         after,
         limit: ORG_PURGE_PAGE_LIMIT,
       });
-      for (const row of page.rows) {
+      // Read-only gate per hotel; a failure halts the step as before.
+      await mapPool(page.rows, PURGE_PROPERTY_CONCURRENCY, async (row) => {
         const gate = await assertTenantActive(env, {
           propertyId: row.propertyId,
           orgId: params.orgId,
@@ -93,18 +115,19 @@ async function runOrgPlan(
         if (!gate.ok) {
           throw new HaltError(gate.error === 'not_found' ? 'subject_missing' : 'tenant_not_active');
         }
-        propertyIds.push(row.propertyId);
-      }
+      });
+      for (const row of page.rows) propertyIds.push(row.propertyId);
       after = page.nextAfter;
     } while (after);
 
     const orgFlip = await trySetOrgStatus(env, params.orgId, 'purging');
     if (!orgFlip.ok) throw new HaltError(orgFlip.error);
 
-    for (const propertyId of propertyIds) {
+    // Idempotent UPDATE ... SET status, safe to repeat on a step retry.
+    await mapPool(propertyIds, PURGE_PROPERTY_CONCURRENCY, async (propertyId) => {
       const propFlip = await trySetPropertyStatus(env, propertyId, 'purging');
       if (!propFlip.ok) throw new HaltError(propFlip.error);
-    }
+    });
 
     return { propertyIds };
   });
@@ -128,8 +151,9 @@ async function runOrgPlan(
     const pageIndex = propertyPage;
     const pageDeleted = await step.do(`purge-property-do-page-${pageIndex}`, async () => {
       const simulateJurisdiction = isJurisdictionSimulate(env);
-      let batchDeleted = 0;
-      for (const propertyId of batch) {
+      // purgeStorageForTenant is idempotent (a repeat finds nothing left to delete). Counts are
+      // summed in input order, so the total matches the sequential walk.
+      const deletedPerProperty = await mapPool(batch, PURGE_PROPERTY_CONCURRENCY, async (propertyId) => {
         const property = await getProperty(env, propertyId);
         if (!property) throw new HaltError('subject_missing');
         const locationHint = locationHintFromTimeZone(property.timeZone);
@@ -145,9 +169,9 @@ async function runOrgPlan(
         ) as DurableObjectStub<PropertyDO>;
         const result = await stub.purgeStorageForTenant();
         if (!result.ok) throw new HaltError(result.error);
-        batchDeleted += result.deletedApprox;
-      }
-      return batchDeleted;
+        return result.deletedApprox;
+      });
+      return deletedPerProperty.reduce((sum, n) => sum + n, 0);
     });
     propertyDeletedTotal += pageDeleted;
     propertyPage += 1;
@@ -197,24 +221,15 @@ async function runOrgPlan(
 
   await step.do(hasEventLogR2(env) ? 'purge-r2' : 'skip-r2', async () => {
     if (!hasEventLogR2(env) || !env.EVENT_LOG_R2) return;
-    let deleted = 0;
-    for (const prefix of eventLogPrefixesForOrg(params.orgId, snapshot.propertyIds)) {
-      deleted += await deleteEventLogPrefix(env.EVENT_LOG_R2, prefix);
-    }
-    for (const propertyId of snapshot.propertyIds) {
-      deleted += await deleteEventLogPrefix(
-        env.EVENT_LOG_R2,
-        reportsPrefixForProperty(propertyId),
-      );
-      deleted += await deleteEventLogPrefix(
-        env.EVENT_LOG_R2,
-        invoicesPrefixForProperty(propertyId),
-      );
-      deleted += await deleteEventLogPrefix(
-        env.EVENT_LOG_R2,
-        cityLedgerStatementsPrefixForProperty(propertyId),
-      );
-    }
+    const bucket = env.EVENT_LOG_R2;
+    // The prefixes are disjoint (event-log, reports, invoices, city-ledger statements), and a
+    // prefix delete is idempotent, so they can run side by side. The sum is order-free.
+    const counts = await mapPool(
+      allPurgeR2Prefixes(params.orgId, snapshot.propertyIds),
+      PURGE_PROPERTY_CONCURRENCY,
+      (prefix) => deleteEventLogPrefix(bucket, prefix),
+    );
+    const deleted = counts.reduce((sum, n) => sum + n, 0);
     replaceStore(stores, { store: 'r2', status: 'reached', deleted });
   });
 
@@ -275,7 +290,7 @@ async function runOrgPlan(
     }
 
     const simulateJurisdiction = isJurisdictionSimulate(env);
-    for (const propertyId of snapshot.propertyIds) {
+    await mapPool(snapshot.propertyIds, PURGE_PROPERTY_CONCURRENCY, async (propertyId) => {
       const property = await getProperty(env, propertyId);
       if (!property) throw new HaltError('subject_missing');
       const locationHint = locationHintFromTimeZone(property.timeZone);
@@ -291,7 +306,7 @@ async function runOrgPlan(
       ) as DurableObjectStub<PropertyDO>;
       const count = await stub.countNonBookkeepingRows();
       if (count !== 0) throw new HaltError('verify_residue');
-    }
+    });
 
     const org = resolveOrgStub(env.ORG_DO, { orgId: params.orgId }) as DurableObjectStub<OrgDO>;
     if ((await org.countNonBookkeepingRows()) !== 0) throw new HaltError('verify_residue');
@@ -305,31 +320,18 @@ async function runOrgPlan(
     const r2 = stores.find((s) => s.store === 'r2');
     if (r2?.status === 'reached') {
       if (!env.EVENT_LOG_R2) throw new HaltError('verify_r2_residue');
-      for (const prefix of eventLogPrefixesForOrg(params.orgId, snapshot.propertyIds)) {
-        try {
-          await assertEventLogPrefixEmpty(env.EVENT_LOG_R2, prefix);
-        } catch {
-          throw new HaltError('verify_r2_residue');
-        }
-      }
-      for (const propertyId of snapshot.propertyIds) {
-        try {
-          await assertEventLogPrefixEmpty(
-            env.EVENT_LOG_R2,
-            reportsPrefixForProperty(propertyId),
-          );
-          await assertEventLogPrefixEmpty(
-            env.EVENT_LOG_R2,
-            invoicesPrefixForProperty(propertyId),
-          );
-          await assertEventLogPrefixEmpty(
-            env.EVENT_LOG_R2,
-            cityLedgerStatementsPrefixForProperty(propertyId),
-          );
-        } catch {
-          throw new HaltError('verify_r2_residue');
-        }
-      }
+      const bucket = env.EVENT_LOG_R2;
+      await mapPool(
+        allPurgeR2Prefixes(params.orgId, snapshot.propertyIds),
+        PURGE_PROPERTY_CONCURRENCY,
+        async (prefix) => {
+          try {
+            await assertEventLogPrefixEmpty(bucket, prefix);
+          } catch {
+            throw new HaltError('verify_r2_residue');
+          }
+        },
+      );
     }
   });
 
@@ -337,10 +339,11 @@ async function runOrgPlan(
     const orgFlip = await trySetOrgStatus(env, params.orgId, 'purged');
     if (!orgFlip.ok) throw new HaltError(orgFlip.error);
 
-    for (const propertyId of snapshot.propertyIds) {
+    // Idempotent status UPDATE; the certificate below is still one row per purge, written after.
+    await mapPool(snapshot.propertyIds, PURGE_PROPERTY_CONCURRENCY, async (propertyId) => {
       const propFlip = await trySetPropertyStatus(env, propertyId, 'purged');
       if (!propFlip.ok) throw new HaltError(propFlip.error);
-    }
+    });
 
     const subjects = [
       { orgId: params.orgId },
@@ -403,7 +406,8 @@ async function runGuestPlan(
         after,
         limit: ORG_PURGE_PAGE_LIMIT,
       });
-      for (const row of page.rows) {
+      // purgeGuestPiiColumns is idempotent (clears the columns for this guest; a repeat clears 0).
+      const counts = await mapPool(page.rows, PURGE_PROPERTY_CONCURRENCY, async (row) => {
         const locationHint = locationHintFromTimeZone(row.timeZone);
         const stub = resolvePropertyStub(
           env.PROPERTY_DO,
@@ -417,8 +421,9 @@ async function runGuestPlan(
         ) as DurableObjectStub<PropertyDO>;
         const result = await stub.purgeGuestPiiColumns(params.guestRef);
         if (!result.ok) throw new HaltError(result.error);
-        deleted += result.deleted;
-      }
+        return result.deleted;
+      });
+      for (const n of counts) deleted += n;
       after = page.nextAfter;
     } while (after);
     replaceStore(stores, {
@@ -466,16 +471,23 @@ async function runGuestPlan(
     if (listed.scanKeys.length > 0 && !env.GUEST_DOCS_R2) throw new HaltError('guest_docs_r2_unbound');
     let deleted = 0;
     if (env.GUEST_DOCS_R2) {
-      for (const key of [...listed.scanKeys, ...listed.computedKeys]) {
-        const head = await env.GUEST_DOCS_R2.head(key);
-        if (head) {
-          await env.GUEST_DOCS_R2.delete(key);
-          deleted += 1;
-        }
-      }
-      for (const prefix of listed.prefixes) {
-        deleted += await deleteEventLogPrefix(env.GUEST_DOCS_R2, prefix);
-      }
+      const bucket = env.GUEST_DOCS_R2;
+      // head + delete per key is idempotent: a retry finds the key gone and counts 0 for it.
+      const keyCounts = await mapPool(
+        [...listed.scanKeys, ...listed.computedKeys],
+        PURGE_PROPERTY_CONCURRENCY,
+        async (key) => {
+          const head = await bucket.head(key);
+          if (!head) return 0;
+          await bucket.delete(key);
+          return 1;
+        },
+      );
+      for (const n of keyCounts) deleted += n;
+      const prefixCounts = await mapPool(listed.prefixes, PURGE_PROPERTY_CONCURRENCY, (prefix) =>
+        deleteEventLogPrefix(bucket, prefix),
+      );
+      for (const n of prefixCounts) deleted += n;
     }
     const cleared = await org().deleteGuestDocumentRows(params.guestRef);
     if (!cleared.ok) throw new HaltError(cleared.error);

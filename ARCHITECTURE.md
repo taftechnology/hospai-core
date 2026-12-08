@@ -420,7 +420,12 @@ documented cap on object count, and PITR per object.
 a DO is one instance in one place. Org data is read-heavy, so:
 
 - hot, cacheable reads (permissions, property registry, org settings) are projected to KV,
-  version-keyed exactly like entitlement snapshots (§6.3)
+  version-keyed exactly like entitlement snapshots (§6.3). In Phase 1 the registry (org and
+  property rows) is instead a per-isolate cache under the read-and-write rule of the
+  [2026-12-08 registry cache
+  spec](docs/superpowers/specs/2026-12-08-registry-cache-read-replicas-design.md) (a read may
+  be 60 s old, a write reads current state), read through D1 replicas; the KV projection
+  follows only if a measured miss rate needs it.
 - OrgDO keeps an in-memory read cache, valid for the lifetime of the instance
 - anything needing a genuine cross-org scan goes to the Iceberg warehouse, never to OrgDO
 

@@ -5,6 +5,7 @@ import { ORG_PURGE_RETENTION_MS } from '@hospai/do-runtime';
 import type { PmsEnv } from './env.js';
 import { hasEventLogR2 } from './event-log.js';
 import { ensurePlatformSchema } from './registry.js';
+import { invalidateRegistry } from './registry-cache.js';
 
 export { ORG_PURGE_RETENTION_MS, PURGE_CERTIFICATE_COLUMNS };
 
@@ -157,6 +158,7 @@ export async function closeOrgForPurge(
     )
       .bind(now, now + retentionMs, orgId)
       .run();
+    invalidateRegistry({ orgId });
     const row = await env.PLATFORM_DB.prepare(`SELECT status FROM org WHERE org_id = ?`)
       .bind(orgId)
       .first<{ status: string }>();
@@ -180,6 +182,7 @@ export async function reopenOrg(
     )
       .bind(orgId)
       .run();
+    invalidateRegistry({ orgId });
     const row = await env.PLATFORM_DB.prepare(`SELECT status FROM org WHERE org_id = ?`)
       .bind(orgId)
       .first<{ status: string }>();

@@ -282,6 +282,7 @@ import { logError, logInfo, logWarn, type ObservabilityContext } from '@hospai/o
 import {
   indexUserOrg,
   listIndexedOrgIds,
+  refreshUserOrgIndexForMe,
   unindexUserOrgIfNoMembership,
 } from './user-org-index.js';
 import { resolveOrgEntitlementStub, resolveOrgStub } from '@hospai/tenant-router';
@@ -574,15 +575,20 @@ async function resolvePropertyContext(
 ): Promise<{ property: PropertyRecord; resolved: NonNullable<Awaited<ReturnType<typeof resolvePropertyFromRegistry>>> } | Response> {
   const validatedPrefetch =
     prefetched?.propertyId === propertyId ? prefetched : undefined;
-  const property = validatedPrefetch ?? (await getProperty(ctx.env, propertyId));
+  // R7.1 §7: intent comes from the route method. A suspended org keeps its reads and refuses writes.
+  const intent = isReadMethod(ctx.request.method) || ctx.routeReadIntent === true ? 'read' : 'write';
+  // Scaling P1 (spec 2026-12-08 §3.1): a read may use a registry row up to 60 s old. A write reads
+  // the org row from the nearest replica; the property row may still come from the cache.
+  const tier = intent === 'read' ? 'cached' : 'current';
+  const property = validatedPrefetch ?? (await getProperty(ctx.env, propertyId, { tier: 'cached' }));
   if (!property) return json({ error: 'not_found' }, 404);
   ctx.observability.orgId = property.orgId;
-  // R7.1 §7: intent comes from the route method. A suspended org keeps its reads and refuses writes.
   const gate = await assertTenantActive(ctx.env, {
     propertyId,
     orgId: property.orgId,
-    prefetchedProperty: validatedPrefetch,
-    intent: isReadMethod(ctx.request.method) || ctx.routeReadIntent === true ? 'read' : 'write',
+    prefetchedProperty: validatedPrefetch ?? property,
+    intent,
+    tier,
   });
   if (!gate.ok) {
     if (gate.error === 'tenant_suspended') {
@@ -598,7 +604,7 @@ async function resolvePropertyContext(
     }
     return json({ error: 'not_found' }, 404);
   }
-  const resolved = await resolvePropertyFromRegistry(ctx.env, propertyId, validatedPrefetch);
+  const resolved = await resolvePropertyFromRegistry(ctx.env, propertyId, property);
   if (!resolved) return json({ error: 'not_found' }, 404);
   return { property, resolved };
 }
@@ -665,6 +671,7 @@ async function resolveTenant(
   env: PmsEnv,
   route: V1RouteDef,
   match: RegExpMatchArray,
+  intent: 'read' | 'write',
 ): Promise<ResolvedTenant | Response> {
   if (route.scope === 'org') {
     const orgId = decodeURIComponent(match[1]!);
@@ -674,14 +681,17 @@ async function resolveTenant(
       if (e instanceof InvalidTenantIdError) return json({ error: 'invalid_tenant_id' }, 400);
       throw e;
     }
-    const orgRow = await getOrg(env, orgId);
+    // Scaling P1: an org-scope read may use the cache; an org-scope write reads the nearest replica.
+    const orgRow = await getOrg(env, orgId, { tier: intent === 'read' ? 'cached' : 'current' });
     if (!orgRow) return json({ error: 'not_found' }, 404);
     return { orgId, propertyId: null, orgStatus: orgRow.status };
   }
 
   if (route.scope === 'property') {
     const propertyId = decodeURIComponent(match[1]!);
-    const property = await getProperty(env, propertyId);
+    // Scaling P1: the property row may come from the cache on writes too (spec §3.1); its org row is
+    // read at `current` for a write in resolvePropertyContext.
+    const property = await getProperty(env, propertyId, { tier: 'cached' });
     if (!property) return json({ error: 'not_found' }, 404);
     return { orgId: property.orgId, propertyId, property };
   }
@@ -4123,7 +4133,8 @@ async function handleGetPropertyMe(ctx: V1DispatchContext): Promise<Response> {
       return json({ error: 'not_found' }, 404, ME_HEADERS);
     }
     // Back-fills users who existed before the discovery index did (best effort, never fails /me).
-    await indexUserOrg(ctx.env, ctx.actor.userId, resolvedCtx.property.orgId);
+    // Scaling P1: conditional, so most calls make no D1 write.
+    await refreshUserOrgIndexForMe(ctx.env, ctx.actor.userId, resolvedCtx.property.orgId);
     return json(
       {
         ok: true,
@@ -15254,7 +15265,12 @@ export async function dispatchV1(
     return new Response(null, { status: 503 });
   }
 
-  const tenant = await resolveTenant(env, route, match);
+  const tenant = await resolveTenant(
+    env,
+    route,
+    match,
+    isReadMethod(request.method) || route.readIntent === true ? 'read' : 'write',
+  );
   if (tenant instanceof Response) return tenant;
   observability.orgId = tenant.orgId;
   if (tenant.propertyId) observability.propertyId = tenant.propertyId;

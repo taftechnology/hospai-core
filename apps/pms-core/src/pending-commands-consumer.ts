@@ -53,7 +53,11 @@ export async function handlePendingCommandsBatch(
         continue;
       }
 
-      const gate = await assertTenantActive(env, { propertyId: provisional.propertyId });
+      const gate = await assertTenantActive(env, {
+        propertyId: provisional.propertyId,
+        // Scaling P1: replay of a queued write reads the nearest replica, never memory.
+        tier: 'current',
+      });
       if (!gate.ok && gate.error === 'tenant_suspended') {
         // R7.1 §7: a queued write replayed against a suspended org is surfaced, never dropped.
         await resolved.stub.recordProvisionalException(provisional, 'tenant_suspended', null);

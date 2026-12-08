@@ -9,6 +9,12 @@ import {
 } from '@hospai/do-runtime';
 import type { Jurisdiction } from '@hospai/tenant-router';
 import type { PmsEnv } from './env.js';
+import {
+  invalidateRegistry,
+  orgCacheKey,
+  propertyCacheKey,
+  readThroughRegistryCache,
+} from './registry-cache.js';
 
 let schemaReady: Promise<void> | null = null;
 
@@ -90,6 +96,12 @@ export async function assertTenantActive(
     allowSuspended?: boolean;
     allowedOrgStatuses?: readonly string[];
     prefetchedProperty?: PropertyRecord;
+    /**
+     * Where the org and property rows come from (scaling P1, spec 2026-12-08 §3.1). Default
+     * `primary`, as before. `cached` is for read-intent requests only; `current` reads the nearest
+     * D1 replica and is for write intent and queue work. Never `cached` for a write.
+     */
+    tier?: Exclude<RegistryTier, 'primary'>;
   },
 ): Promise<{ ok: true } | { ok: false; error: TenantActiveDenial; status?: string }> {
   const allowedOrgStatuses =
@@ -100,11 +112,15 @@ export async function assertTenantActive(
       ? { ok: false, error: 'tenant_suspended', status }
       : { ok: false, error: 'tenant_not_active', status };
   await ensurePlatformSchema(env.PLATFORM_DB);
+  // One replica session per gate evaluation; it is not kept past the call.
+  const lookup: RegistryReadOpts = opts.tier
+    ? { tier: opts.tier, session: platformReadSession(env) }
+    : {};
   if (opts.propertyId) {
     const property =
       opts.prefetchedProperty?.propertyId === opts.propertyId
         ? opts.prefetchedProperty
-        : await getProperty(env, opts.propertyId);
+        : await getProperty(env, opts.propertyId, lookup);
     if (!property) return { ok: false, error: 'not_found' };
     if (property.status !== 'active') {
       return { ok: false, error: 'tenant_not_active', status: property.status };
@@ -112,13 +128,13 @@ export async function assertTenantActive(
     if (opts.orgId && property.orgId !== opts.orgId) {
       return { ok: false, error: 'not_found' };
     }
-    const org = await getOrg(env, property.orgId);
+    const org = await getOrg(env, property.orgId, lookup);
     if (!org) return { ok: false, error: 'not_found' };
     if (!allowedOrgStatuses.includes(org.status)) return denyOrg(org.status);
     return { ok: true };
   }
   if (opts.orgId) {
-    const org = await getOrg(env, opts.orgId);
+    const org = await getOrg(env, opts.orgId, lookup);
     if (!org) return { ok: false, error: 'not_found' };
     if (!allowedOrgStatuses.includes(org.status)) return denyOrg(org.status);
     return { ok: true };
@@ -138,26 +154,63 @@ function rowToProperty(row: Record<string, unknown>): PropertyRecord {
   };
 }
 
-export async function getProperty(
-  env: PmsEnv,
+/**
+ * Where a registry row is read from (scaling P1/P2, spec 2026-12-08 §3.1, §4).
+ *
+ * - `primary` (the default, unchanged): the plain `PLATFORM_DB` binding.
+ * - `current`: the nearest D1 replica through a Sessions API session; never memory.
+ * - `cached`: per-isolate memory at most 60 s old; a miss reads `current`.
+ */
+export type RegistryTier = 'primary' | 'current' | 'cached';
+
+export type RegistryReadOpts = {
+  tier?: RegistryTier;
+  /** A session the caller already opened (one per gate evaluation). */
+  session?: Pick<D1Database, 'prepare'>;
+};
+
+/**
+ * The reader for `current` and cache-miss reads: `withSession('first-unconstrained')` when the
+ * binding has it, otherwise the plain binding (local and test runtimes). With replication off a
+ * session reads the primary, so the code works either way.
+ */
+export function platformReadSession(env: PmsEnv): Pick<D1Database, 'prepare'> {
+  const db = env.PLATFORM_DB as D1Database & {
+    withSession?: (constraint?: string) => Pick<D1Database, 'prepare'>;
+  };
+  return typeof db.withSession === 'function' ? db.withSession('first-unconstrained') : db;
+}
+
+async function selectProperty(
+  reader: Pick<D1Database, 'prepare'>,
   propertyId: string,
 ): Promise<PropertyRecord | null> {
-  // Reads assume migrations already applied (deploy / ensurePlatformSchema on writes).
-  const row = await env.PLATFORM_DB.prepare(`SELECT * FROM property WHERE property_id = ?`)
-    .bind(propertyId)
-    .first();
+  const row = await reader.prepare(`SELECT * FROM property WHERE property_id = ?`).bind(propertyId).first();
   if (!row) return null;
   return rowToProperty(row as Record<string, unknown>);
 }
 
-export async function getOrg(
+export async function getProperty(
   env: PmsEnv,
+  propertyId: string,
+  opts?: RegistryReadOpts,
+): Promise<PropertyRecord | null> {
+  // Reads assume migrations already applied (deploy / ensurePlatformSchema on writes).
+  const tier = opts?.tier ?? 'primary';
+  if (tier === 'primary') return selectProperty(env.PLATFORM_DB, propertyId);
+  const readCurrent = () => selectProperty(opts?.session ?? platformReadSession(env), propertyId);
+  if (tier === 'current') return readCurrent();
+  return readThroughRegistryCache(propertyCacheKey(propertyId), readCurrent);
+}
+
+type OrgRegistryRow = { orgId: string; name: string; status: string; createdAt: number };
+
+async function selectOrg(
+  reader: Pick<D1Database, 'prepare'>,
   orgId: string,
-): Promise<{ orgId: string; name: string; status: string; createdAt: number } | null> {
-  await ensurePlatformSchema(env.PLATFORM_DB);
-  const row = await env.PLATFORM_DB.prepare(
-    `SELECT org_id, name, status, created_at FROM org WHERE org_id = ?`,
-  )
+): Promise<OrgRegistryRow | null> {
+  const row = await reader
+    .prepare(`SELECT org_id, name, status, created_at FROM org WHERE org_id = ?`)
     .bind(orgId)
     .first<{ org_id: string; name: string; status: string; created_at: number }>();
   if (!row) return null;
@@ -167,6 +220,24 @@ export async function getOrg(
     status: row.status,
     createdAt: row.created_at,
   };
+}
+
+export async function getOrg(
+  env: PmsEnv,
+  orgId: string,
+  opts?: RegistryReadOpts,
+): Promise<OrgRegistryRow | null> {
+  const tier = opts?.tier ?? 'primary';
+  if (tier === 'primary') {
+    await ensurePlatformSchema(env.PLATFORM_DB);
+    return selectOrg(env.PLATFORM_DB, orgId);
+  }
+  const readCurrent = async () => {
+    await ensurePlatformSchema(env.PLATFORM_DB);
+    return selectOrg(opts?.session ?? platformReadSession(env), orgId);
+  };
+  if (tier === 'current') return readCurrent();
+  return readThroughRegistryCache(orgCacheKey(orgId), readCurrent);
 }
 
 export type PageOpts = { limit?: number; after?: string | null };
@@ -448,6 +519,7 @@ export async function trySetOrgStatus(
     await env.PLATFORM_DB.prepare(`UPDATE org SET status = ? WHERE org_id = ?`)
       .bind(status, orgId)
       .run();
+    invalidateRegistry({ orgId });
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -464,6 +536,7 @@ export async function trySetPropertyStatus(
     await env.PLATFORM_DB.prepare(`UPDATE property SET status = ? WHERE property_id = ?`)
       .bind(status, propertyId)
       .run();
+    invalidateRegistry({ propertyId });
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -477,6 +550,7 @@ export async function tryDeleteOrg(
   await ensurePlatformSchema(env.PLATFORM_DB);
   try {
     await env.PLATFORM_DB.prepare(`DELETE FROM org WHERE org_id = ?`).bind(orgId).run();
+    invalidateRegistry({ orgId });
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -490,6 +564,7 @@ export async function tryDeleteProperty(
   await ensurePlatformSchema(env.PLATFORM_DB);
   try {
     await env.PLATFORM_DB.prepare(`DELETE FROM property WHERE property_id = ?`).bind(propertyId).run();
+    invalidateRegistry({ propertyId });
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -622,6 +697,8 @@ export async function insertProperty(
   } else {
     await insert.run();
   }
+  // A row that did not exist is never cached, so this is only a courtesy to this isolate.
+  invalidateRegistry({ propertyId: property.propertyId });
   return created;
 }
 
@@ -633,6 +710,7 @@ export async function updatePropertyName(
   const result = await env.PLATFORM_DB.prepare(`UPDATE property SET name = ? WHERE property_id = ?`)
     .bind(name, propertyId)
     .run();
+  invalidateRegistry({ propertyId });
   return (result.meta?.changes ?? 0) > 0;
 }
 

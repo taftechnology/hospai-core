@@ -9,13 +9,17 @@ import {
   resetPlatformSchemaGate,
   setKillSwitch,
 } from '../src/registry.js';
+import { resetRegistryCacheForTest } from '../src/registry-cache.js';
 import { seedBarRatesForHorizon } from './fixtures.js';
 import { createGuest, orgStub as testOrgStub } from './guest-helpers.js';
 
 /** Captured 2026-08-15 on main; re-capture if fixture changes. */
 const BASELINE_ME_PREPARE_TOTAL = 5;
 const BASELINE_ME_ELAPSED_MS = 3;
-/** Two registry reads plus the R4.4 user_org back-fill upsert on every successful /me. */
+/**
+ * Two registry reads plus the `user_org` freshness read of /me (scaling P1: the upsert itself now
+ * runs only when the row is missing or older than 24 h). Cold registry cache, see the specs below.
+ */
 const POST_F1_ME_PREPARE_TOTAL = 3;
 /** pms.core entitlement routes add one snapshot prepare beyond the two registry reads. */
 const POST_F1_ENTITLED_PROPERTY_PREPARE_TOTAL = 3;
@@ -32,6 +36,20 @@ function countingEnv(): { env: typeof env; prepares: string[] } {
         return (sql: string) => {
           prepares.push(sql);
           return target.prepare(sql);
+        };
+      }
+      // Scaling P2: replica reads go through a Sessions API session; count those prepares too.
+      if (prop === 'withSession') {
+        return (constraint?: string) => {
+          const session = target.withSession(constraint as never);
+          return {
+            prepare: (sql: string) => {
+              prepares.push(sql);
+              return session.prepare(sql);
+            },
+            batch: (statements: D1PreparedStatement[]) => session.batch(statements),
+            getBookmark: () => session.getBookmark(),
+          };
         };
       }
       const value = Reflect.get(target, prop);
@@ -189,6 +207,9 @@ describe('dispatch registry dedup — GET /v1/properties/:id/me', () => {
     const owner = `user_dedup_${crypto.randomUUID()}`;
     const { propertyId } = await provisionHotel(owner);
 
+    // Scaling P1: a warm cache issues 0 registry statements (registry-cache.spec.ts). This spec keeps
+    // pinning that a COLD request reads each row once, so start from an empty cache.
+    resetRegistryCacheForTest();
     const counted = countingEnv();
     const t0 = performance.now();
     const res = await fetchMe(propertyId, owner, counted.env);
@@ -226,6 +247,7 @@ describe('dispatch registry dedup — GET folio (mutating-family read)', () => {
         .status,
     ).toBe(201);
 
+    resetRegistryCacheForTest();
     const counted = countingEnv();
     const res = await fetchFolio(propertyId, reservationId, owner, counted.env);
     const totalPrepares = counted.prepares.length;

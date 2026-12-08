@@ -76,6 +76,7 @@ import type { PmsEnv } from './env.js';
 import type { OrgDO } from './org-do.js';
 import { provisionProperty, resolvePropertyFromRegistry } from './provision.js';
 import { ensurePlatformSchema, getOrg, getProperty } from './registry.js';
+import { invalidateRegistry } from './registry-cache.js';
 import { indexUserOrg } from './user-org-index.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -928,6 +929,8 @@ async function setOrgStatus(
     actionStatement(env, actionId, p, { commandId, orgId: org.orgId, before: { status: from }, after: { status: to } }, true),
   ]);
   const done = finishGuarded(p, outcome, actionId);
+  // Local courtesy: other isolates see the change on their next write or within the 60 s read TTL.
+  invalidateRegistry({ orgId: org.orgId });
   return !done.ok && done.detail === 'conflict' ? opsFail(INVALID_STATUS_TRANSITION) : done;
 }
 

@@ -370,6 +370,8 @@ async function computeGate(
       {
         ...(located.propertyId ? { propertyId: located.propertyId } : { orgId: located.orgId }),
         intent: 'read',
+        // Scaling P1: queue work reads the nearest replica, never memory.
+        tier: 'current',
       },
     );
     if (!tenant.ok) return { kind: 'skip', reason: 'tenant_inactive' };

@@ -79,9 +79,13 @@ The production and staging workflows already run `wrangler d1 migrations apply �
 
 **Spec decision required.** A cache means a suspended or cancelled tenant keeps working until the TTL expires. The spec must pick the TTL (the existing 60 s permission/entitlement cache is the precedent) and say whether kill-switch and purge bypass the cache. Do not ship a cache that lets purge or org cancel lag.
 
+**Status: built locally, not yet measured on staging.** Decided in [the 2026-12-08 spec](../superpowers/specs/2026-12-08-registry-cache-read-replicas-design.md) (60 s TTL; reads may use the cache, writes read the org row at `current`; purge and org cancel read the primary). Code: `registry-cache.ts`, the tiers in `registry.ts`, the conditional `/me` write in `user-org-index.ts`. Characterization spec: `apps/pms-core/test/registry-cache.spec.ts`. Statement counts with a warm cache: property GET 2 → 0, property write 2 → 1, org GET 1 → 0, org write 1 → 1; `/me` makes no `user_org` write unless the row is missing or older than 24 h. Staging measurement of latency and of the cache miss rate is still to do.
+
 ### P2. D1 read replication is off
 
 Staging `hospai-platform-staging` reports replication disabled. Enabling it requires every read to go through the Sessions API (`withSession`), or reads stay on the primary. Do this together with P1: the cache removes most reads, replication makes the remainder local.
+
+**Status: code built locally; replication still off.** The `current` tier and cache misses read through `withSession('first-unconstrained')` (`platformReadSession` in `registry.ts`), falling back to the plain binding where the runtime has no sessions. The code works whether replication is on or off. Turning replication on for staging and production needs the owner's approval each time and is not part of the deploy. Replica lag has not been measured; staging measures it (suspend, then write, timed against the primary) after replication is on.
 
 ---
 
@@ -209,6 +213,8 @@ Dropped, with the reason:
 **Estimate:** with G4 fixed, the practical ceiling is several hundred hotels in one org before the OrgDO becomes the bottleneck at peak.
 
 **Fix direction:** the §4.3 KV projection of permissions (or a short Worker-side cache, same TTL decision as P1). This is the same security trade-off as P1: a revoked user keeps access until the TTL expires. Decide both in one spec.
+
+**Status: decided in the [2026-12-08 spec](../superpowers/specs/2026-12-08-registry-cache-read-replicas-design.md) §5; built at slot 10.** Reads may use a 60 s per-isolate role cache (allowed results only); writes always call `OrgDO.assertPermission`.
 
 ### O2. OrgDO and OrgEntitlementDO get no location hint
 

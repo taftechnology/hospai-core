@@ -72,7 +72,7 @@ Ten commands, `ops.*`:
 
 | Command | Does | Refuses |
 |---|---|---|
-| `ops.create_org` | Creates the org row (status `active`) and its subscription on the chosen plan. `orgId` is client-chosen and checked with `validateTenantId`. | Existing org id: 409 `org_exists`, with no fields of the existing org. |
+| `ops.create_org` | Creates the org row (status `active`) and its subscription on the chosen plan. `orgId` is client-chosen and checked with `validateTenantId`. | Existing org id: 409 `org_exists`, with no fields of the existing org. Optional `timeZone` (IANA) is a placement hint for the first OrgDO touch only (scaling audit O2): not stored, part of the fingerprint, invalid is `invalid_timezone`. |
 | `ops.add_property` | Calls `provisionProperty` with the operator actor: same id, time zone, currency and jurisdiction validation, the same OrgEntitlementDO slot, and the same cross-tenant rules. | `property_exists` (409, no foreign row), `jurisdiction_conflict`, `limit_exceeded` (422), `tenant_not_active`. |
 | `ops.add_org_owner` | Looks up a Clerk user by email (pms-core already holds the Clerk secret) and writes the same owner membership that the bootstrap actor gets today. Stores the user id, not the email. | No such Clerk user: 404 `user_not_found`. The console tells the operator to have the person sign up first. HospAI sends no email in v1. |
 | `ops.set_plan` | Updates `subscription.plan_code`. The existing trigger forces an `entitlement_version` bump. | Unknown plan. A downgrade below current use (properties used > new limit): 422 `plan_below_usage`. |

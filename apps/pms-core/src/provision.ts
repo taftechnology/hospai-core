@@ -82,10 +82,9 @@ export async function provisionProperty(
 
   await upsertOrg(env, input.orgId, input.orgName ?? input.orgId);
 
-  const entitlement = resolveOrgEntitlementStub(
-    env.ORG_ENTITLEMENT_DO,
-    input.orgId,
-  ) as DurableObjectStub<OrgEntitlementDO>;
+  const entitlement = resolveOrgEntitlementStub(env.ORG_ENTITLEMENT_DO, input.orgId, {
+    locationHint,
+  }) as DurableObjectStub<OrgEntitlementDO>;
   const slot = await entitlement.reservePropertySlot(input.orgId);
   if (!slot.ok) {
     return { ok: false, error: 'limit_exceeded', featureKey: 'pms.properties.limit' };
@@ -126,7 +125,7 @@ async function syncOrgAndPropertyDo(
   actor: ProvisionActor,
   ledgerCurrency: string,
 ): Promise<void> {
-  const org = resolveOrgStub(env.ORG_DO, { orgId: property.orgId }) as DurableObjectStub<OrgDO>;
+  const org = resolveOrgStub(env.ORG_DO, { orgId: property.orgId, locationHint }) as DurableObjectStub<OrgDO>;
   // An operator is never a tenant member (R7.1 §5): no membership, no discovery-index row. The hotel
   // gets its owner from `ops.add_org_owner`.
   if (actor.kind === 'user') {

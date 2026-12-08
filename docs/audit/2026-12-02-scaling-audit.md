@@ -222,6 +222,8 @@ Dropped, with the reason:
 
 **Fix:** pass `locationHintFromTimeZone` (`:68`) from the org's or first property's time zone when creating the stub, for both org namespaces. No migration needed; existing DOs keep their placement.
 
+**Status: built 2026-12-08; deployed to staging with this change.** `resolveOrgEntitlementStub` takes `{ locationHint }`. Property provisioning (`POST /v1/orgs/:orgId/properties` and ops `addProperty`, both through `provisionProperty`) passes `locationHintFromTimeZone(property timeZone)` to the OrgDO and OrgEntitlementDO stubs; a hint on an existing object is a no-op. `ops.create_org` takes an optional `timeZone`, used only as the placement hint for the first OrgDO touch (not stored, part of the idempotency fingerprint, invalid zone is `invalid_request` / `invalid_timezone`); the web-admin create-customer form sends it, default `Asia/Kolkata`. Self-serve `POST /v1/orgs` is unchanged: the caller is at the hotel, so default placement near the first caller is right. Existing DOs keep their placement.
+
 ---
 
 ## J — platform-wide jobs

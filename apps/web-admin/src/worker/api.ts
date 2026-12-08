@@ -177,7 +177,16 @@ async function route(ctx: Ctx, operator: { displayName: string; role: OpsRole })
       );
     }
     if (path === '/api/customers') {
-      return respond(await pms.createOrg({ ...base, orgId: str(b.orgId), name: str(b.name), planCode: str(b.planCode) }));
+      const timeZone = optStr(b.timeZone);
+      return respond(
+        await pms.createOrg({
+          ...base,
+          orgId: str(b.orgId),
+          name: str(b.name),
+          planCode: str(b.planCode),
+          ...(timeZone === null ? {} : { timeZone }),
+        }),
+      );
     }
     if (path === '/api/operators') {
       return respond(

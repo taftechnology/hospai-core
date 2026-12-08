@@ -68,7 +68,7 @@ import {
   type PropertyRecord,
 } from '@hospai/contracts';
 import { logError } from '@hospai/observability';
-import { resolveOrgStub } from '@hospai/tenant-router';
+import { InvalidTimeZoneError, locationHintFromTimeZone, resolveOrgStub } from '@hospai/tenant-router';
 import { commandErrorHttpStatus } from './command-error-http.js';
 import { lookupUserIdByEmail } from './clerk-lookup.js';
 import { isPropertyDoTransportFailure } from './do-transport-failure.js';
@@ -531,18 +531,36 @@ function selfActionStatement(
 
 export async function createOrg(
   env: PmsEnv,
-  input: WriteInput & { orgId: string; name: string; planCode: string },
+  input: WriteInput & { orgId: string; name: string; planCode: string; timeZone?: string },
 ): Promise<OpsWriteOk | OpsFailure> {
   const orgId = input?.orgId;
   const name = cleanText(input?.name, 1, 200);
   const planCode = typeof input?.planCode === 'string' ? input.planCode : '';
-  const p = await prepareWrite(env, 'ops.create_org', input, { orgId, name, planCode });
+  // Placement hint only (scaling audit O2): never stored, but fingerprinted so a replay cannot swap it.
+  const timeZone =
+    input?.timeZone === undefined || input.timeZone === null ? undefined : cleanText(input.timeZone, 1, 64);
+  const p = await prepareWrite(env, 'ops.create_org', input, {
+    orgId,
+    name,
+    planCode,
+    timeZone: timeZone ?? undefined,
+  });
   if ('ok' in p) return p;
   if (!tenantIdOk(orgId)) return opsFail(INVALID_REQUEST, 'invalid_tenant_id');
   if (name === null) return opsFail(INVALID_REQUEST, 'name');
+  let locationHint: string | undefined;
+  if (input.timeZone !== undefined && input.timeZone !== null) {
+    if (timeZone === null) return opsFail(INVALID_REQUEST, 'invalid_timezone');
+    try {
+      locationHint = locationHintFromTimeZone(timeZone!);
+    } catch (e) {
+      if (e instanceof InvalidTimeZoneError) return opsFail(INVALID_REQUEST, 'invalid_timezone');
+      throw e;
+    }
+  }
 
   const afterCommit = async (): Promise<void> => {
-    const stub = resolveOrgStub(env.ORG_DO, { orgId }) as DurableObjectStub<OrgDO>;
+    const stub = resolveOrgStub(env.ORG_DO, { orgId, locationHint }) as DurableObjectStub<OrgDO>;
     await stub.ensureMetaOrgId(orgId);
   };
 

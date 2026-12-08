@@ -157,7 +157,11 @@ describe('catalog pickers', () => {
     await user.type(screen.getByLabelText('Reason'), 'Signed');
     await user.click(screen.getByRole('button', { name: 'Create customer' }));
     await screen.findByText(/The customer is created/);
-    expect(calls.find((c) => c.method === 'POST')!.body).toMatchObject({ name: 'Big Group', planCode: 'group' });
+    expect(calls.find((c) => c.method === 'POST')!.body).toMatchObject({
+      name: 'Big Group',
+      planCode: 'group',
+      timeZone: 'Asia/Kolkata',
+    });
   });
 
   it('Create customer without a chosen plan sends nothing', async () => {

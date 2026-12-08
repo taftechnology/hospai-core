@@ -78,6 +78,18 @@ describe('mutating /api requests', () => {
     });
   });
 
+  it('passes an optional timeZone through to createOrg and omits it when absent', async () => {
+    signIn();
+    const env = makeEnv();
+    const w = { clientKey: 'k', reason: 'r', orgId: 'o', name: 'n', planCode: 'p' };
+    await worker.fetch(post('/api/customers', { ...w, timeZone: 'Asia/Kolkata' }), env);
+    expect(env.PMS_OPS.createOrg).toHaveBeenLastCalledWith(
+      expect.objectContaining({ orgId: 'o', timeZone: 'Asia/Kolkata' }),
+    );
+    await worker.fetch(post('/api/customers', w), env);
+    expect(env.PMS_OPS.createOrg).toHaveBeenLastCalledWith(expect.not.objectContaining({ timeZone: expect.anything() }));
+  });
+
   it('maps OpsFailure.status and carries the error code', async () => {
     signIn();
     const pms = fakePms({ suspendOrg: vi.fn(async () => ({ ok: false, error: 'invalid_status_transition', status: 409 })) });

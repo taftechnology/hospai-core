@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:test';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { resolveOrgStub } from '@hospai/tenant-router';
+import { locationHintFromTimeZone, resolveOrgStub } from '@hospai/tenant-router';
 import {
   COMMAND_BY_ID,
   OPS_COMMAND_IDS,
@@ -290,6 +290,81 @@ describe('roles, reason, kill-switch', () => {
     expect(await ops.listOperatorActions(env, { operatorId: viewer.operatorId })).toMatchObject({ ok: true });
     expect(await ops.listOperators(env, { operatorId: admin.operatorId })).toMatchObject({ ok: true });
     expect((await getOrg(env, orgId))!.status).toBe('active');
+  });
+});
+
+describe('create customer placement hint (scaling audit O2)', () => {
+  function spyOrgNamespace(): { gets: Array<{ name: string; opts: unknown }>; ns: typeof env.ORG_DO } {
+    const gets: Array<{ name: string; opts: unknown }> = [];
+    const ns = new Proxy(env.ORG_DO, {
+      get(target, prop) {
+        if (prop === 'get') {
+          return (id: DurableObjectId, opts?: unknown) => {
+            gets.push({ name: id.name ?? '', opts });
+            return target.get(id, opts as never);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    return { gets, ns };
+  }
+
+  it('passes the hint from timeZone to the first OrgDO touch', async () => {
+    const { gets, ns } = spyOrgNamespace();
+    const orgId = uid('org_tz');
+    const res = await ops.createOrg(withEnv({ ORG_DO: ns }), {
+      ...w(admin.operatorId),
+      orgId,
+      name: 'Hinted',
+      planCode: 'growth',
+      timeZone: 'Asia/Kolkata',
+    });
+    expect(res).toMatchObject({ ok: true, replayed: false });
+    expect(gets.length).toBeGreaterThan(0);
+    for (const g of gets) expect(g.opts).toEqual({ locationHint: locationHintFromTimeZone('Asia/Kolkata') });
+  });
+
+  it('without timeZone the stub is resolved with no hint, as before', async () => {
+    const { gets, ns } = spyOrgNamespace();
+    const res = await ops.createOrg(withEnv({ ORG_DO: ns }), {
+      ...w(admin.operatorId),
+      orgId: uid('org_notz'),
+      name: 'Plain',
+      planCode: 'growth',
+    });
+    expect(res).toMatchObject({ ok: true });
+    for (const g of gets) expect(g.opts).toBeUndefined();
+  });
+
+  it('refuses an invalid time zone with detail invalid_timezone and creates nothing', async () => {
+    const orgId = uid('org_badtz');
+    for (const timeZone of ['Not/AZone', '   ', 'x'.repeat(80)]) {
+      expect(
+        await ops.createOrg(env, { ...w(admin.operatorId), orgId, name: 'Bad', planCode: 'growth', timeZone }),
+      ).toMatchObject({ ok: false, error: 'invalid_request', detail: 'invalid_timezone', status: 422 });
+    }
+    expect(await getOrg(env, orgId)).toBeNull();
+    expect(await actionRows('org_id = ?', orgId)).toHaveLength(0);
+  });
+
+  it('replays the same key and timeZone; another timeZone on the same key is 409', async () => {
+    const input = {
+      ...w(admin.operatorId),
+      orgId: uid('org_tzidem'),
+      name: 'TzIdem',
+      planCode: 'growth',
+      timeZone: 'Asia/Kolkata',
+    };
+    expect(await ops.createOrg(env, input)).toMatchObject({ ok: true, replayed: false });
+    expect(await ops.createOrg(env, input)).toMatchObject({ ok: true, replayed: true });
+    expect(await ops.createOrg(env, { ...input, timeZone: 'Europe/Berlin' })).toMatchObject({
+      ok: false,
+      error: 'idempotency_key_reused',
+      status: 409,
+    });
+    expect(await actionRows('org_id = ?', input.orgId)).toHaveLength(1);
   });
 });
 

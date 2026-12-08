@@ -55,7 +55,7 @@ export interface PmsOpsBinding {
   }): Promise<OperatorActionPage | OpsFailure>;
   listCatalog(input: { operatorId: string }): Promise<OpsCatalog | OpsFailure>;
   listOperators(input: { operatorId: string }): Promise<{ ok: true; operators: OperatorView[] } | OpsFailure>;
-  createOrg: Write<{ orgId: string; name: string; planCode: string }>;
+  createOrg: Write<{ orgId: string; name: string; planCode: string; timeZone?: string }>;
   addProperty(
     input: WriteBase & {
       orgId: string;

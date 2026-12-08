@@ -15,6 +15,7 @@ export function CreateCustomerScreen() {
   const [orgId, setOrgId] = useState(() => newId('org'));
   const [name, setName] = useState('');
   const [planCode, setPlanCode] = useState('');
+  const [timeZone, setTimeZone] = useState('Asia/Kolkata');
   const catalog = useCatalog();
   const plans = planOptions(catalog.data);
   const write = useOpsWrite('/customers', () => [opsKeys.customersAll(), opsKeys.actionsAll()]);
@@ -22,7 +23,14 @@ export function CreateCustomerScreen() {
     write,
     () =>
       orgId.trim() && name.trim() && planCode.trim()
-        ? { payload: { orgId: orgId.trim(), name: name.trim(), planCode: planCode.trim() } }
+        ? {
+            payload: {
+              orgId: orgId.trim(),
+              name: name.trim(),
+              planCode: planCode.trim(),
+              ...(timeZone.trim() ? { timeZone: timeZone.trim() } : {}),
+            },
+          }
         : { error: 'Customer id, name and plan are required.' },
   );
 
@@ -43,6 +51,11 @@ export function CreateCustomerScreen() {
             label="Customer id"
             hint="Chosen once; it cannot change. A new one is suggested."
             control={<Input value={orgId} onChange={(e) => setOrgId(e.target.value)} />}
+          />
+          <Field
+            label="Home time zone"
+            hint="An IANA zone such as Asia/Kolkata. Places the customer record near its hotels; it is not stored."
+            control={<Input value={timeZone} onChange={(e) => setTimeZone(e.target.value)} />}
           />
           <CatalogField
             label="Plan"

@@ -5,6 +5,7 @@ import {
   JurisdictionMismatchError,
   locationHintFromTimeZone,
   InvalidTimeZoneError,
+  resolveOrgEntitlementStub,
   resolveOrgStub,
   resolvePropertyStub,
   TENANT_ROUTER_PACKAGE,
@@ -36,6 +37,21 @@ describe('tenant-router', () => {
       },
     };
     expect(resolveOrgStub(ns, { orgId: 'org_1' })).toBe(stub);
+  });
+
+  it('resolveOrgEntitlementStub passes the location hint to ns.get only when given', () => {
+    const gets: unknown[] = [];
+    const ns = {
+      idFromName: (name: string) => ({ id: name }),
+      get(_id: unknown, opts?: { locationHint?: string }) {
+        gets.push(opts);
+        return { kind: 'ent' };
+      },
+    };
+    resolveOrgEntitlementStub(ns, 'org_1', { locationHint: 'apac' });
+    resolveOrgEntitlementStub(ns, 'org_1');
+    resolveOrgEntitlementStub(ns, 'org_1', {});
+    expect(gets).toEqual([{ locationHint: 'apac' }, undefined, undefined]);
   });
 
   it('resolves via idFromName on the namespace when jurisdiction is null', () => {

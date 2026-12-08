@@ -52,7 +52,7 @@ export class OpsEntrypoint extends WorkerEntrypoint<PmsEnv> {
   }
 
   // The ten ops.* writes
-  createOrg(input: W & { orgId: string; name: string; planCode: string }) {
+  createOrg(input: W & { orgId: string; name: string; planCode: string; timeZone?: string }) {
     return ops.createOrg(this.env, input);
   }
   addProperty(

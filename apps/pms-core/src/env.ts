@@ -37,6 +37,12 @@ export type PurgeWorkflowParams =
  * RPC payload for `OpsCopyWorkflow` (R7.5). Ids only: the run row in Platform D1 (`ops_copy_run`)
  * holds source, target, kinds and progress, so a restarted instance reads the same truth.
  */
+/**
+ * RPC payload for `OpsHealthWorkflow` (scaling J2). `nowMs` is fixed once per sweep so every page
+ * reads against the same instant. `pageSize` is a test seam; production leaves it out.
+ */
+export type OpsHealthWorkflowParams = { nowMs: number; pageSize?: number };
+
 export type OpsCopyWorkflowParams = { copyId: string; operatorId: string; attempt: number };
 
 /** One consumer's retry. The events queue message stays the original envelope. */
@@ -73,6 +79,11 @@ export type PmsEnv = {
   PURGE_WORKFLOW: Workflow<PurgeWorkflowParams>;
   /** R7.5 copy setup from another hotel — one step per kind, run by an operator. */
   OPS_COPY_WORKFLOW: Workflow<OpsCopyWorkflowParams>;
+  /**
+   * Scaling J2: the cron starts one instance per 5-minute slot, one step per page of hotels.
+   * Optional so a worker without it (local dev, tests) sweeps inline.
+   */
+  OPS_HEALTH_WORKFLOW?: Workflow<OpsHealthWorkflowParams>;
   PLATFORM_DB: D1Database;
   /** ARI projection — availability_day rows projected by the event consumer. */
   ARI_KV: KVNamespace;

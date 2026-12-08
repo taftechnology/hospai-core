@@ -122,6 +122,11 @@
       "binding": "OPS_COPY_WORKFLOW",
       "name": "hospai-ops-copy",
       "class_name": "OpsCopyWorkflow"
+    },
+    {
+      "binding": "OPS_HEALTH_WORKFLOW",
+      "name": "hospai-ops-health",
+      "class_name": "OpsHealthWorkflow"
     }
   ],
   "d1_databases": [
@@ -283,6 +288,11 @@
           "binding": "OPS_COPY_WORKFLOW",
           "name": "hospai-ops-copy-staging",
           "class_name": "OpsCopyWorkflow"
+        },
+        {
+          "binding": "OPS_HEALTH_WORKFLOW",
+          "name": "hospai-ops-health-staging",
+          "class_name": "OpsHealthWorkflow"
         }
       ],
       "d1_databases": [
@@ -451,6 +461,11 @@
           "binding": "OPS_COPY_WORKFLOW",
           "name": "hospai-ops-copy",
           "class_name": "OpsCopyWorkflow"
+        },
+        {
+          "binding": "OPS_HEALTH_WORKFLOW",
+          "name": "hospai-ops-health",
+          "class_name": "OpsHealthWorkflow"
         }
       ],
       "d1_databases": [

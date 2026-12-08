@@ -21,7 +21,7 @@ import {
 import { handlePendingCommandsBatch } from './pending-commands-consumer.js';
 import { handleV1 } from './v1-handler.js';
 import { secureResponse } from './security-headers.js';
-import { runOpsHealthSweep } from './ops-health-sweep.js';
+import { startOpsHealthSweep } from './ops-health-sweep.js';
 
 export type { PmsEnv } from './env.js';
 export { PropertyDO } from './property-do.js';
@@ -31,6 +31,7 @@ export { NightAuditWorkflow } from './night-audit-workflow.js';
 export { MigrationSweepWorkflow } from './migration-sweep-workflow.js';
 export { PurgeWorkflow } from './purge-workflow.js';
 export { OpsCopyWorkflow } from './ops-copy-workflow.js';
+export { OpsHealthWorkflow } from './ops-health-workflow.js';
 export { runOpsHealthSweep } from './ops-health-sweep.js';
 // R7.1: the Ops Console's service-binding entrypoint. Not reachable from fetch().
 export { OpsEntrypoint } from './ops-entrypoint.js';
@@ -175,7 +176,7 @@ export default {
 
   // Cron trigger every 5 minutes (staging and production only): the R7.2 health sweep.
   async scheduled(_controller: ScheduledController, env: PmsEnv): Promise<void> {
-    await runOpsHealthSweep(env, Date.now());
+    await startOpsHealthSweep(env, Date.now());
   },
 
   async queue(batch: MessageBatch<unknown>, env: PmsEnv): Promise<void> {

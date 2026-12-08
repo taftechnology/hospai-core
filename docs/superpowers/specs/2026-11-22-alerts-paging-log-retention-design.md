@@ -54,11 +54,11 @@ The §13 table is the target. This slice alerts on the signals the product can m
 
 ### 3.1 Shape
 
-- **Trigger:** a cron trigger, `*/5 * * * *`, in `env.staging` and `env.production` only. The top-level (local) config has none. pms-core gains a `scheduled` handler that calls `runOpsHealthSweep(env, nowMs)`. The function is exported so tests call it directly.
+- **Trigger:** a cron trigger, `*/5 * * * *`, in `env.staging` and `env.production` only. The top-level (local) config has none. pms-core gains a `scheduled` handler that starts the sweep (see Ceiling below). `runOpsHealthSweep(env, nowMs)` is exported so tests call it directly.
 - **Which hotels:** platform D1 `property` joined to `org`, where both statuses are live (`active`, or `suspended` once R7.1 adds it: a suspended hotel still runs night audit). Keyset-paged, 100 per page. `listPropertyIds` stays as it is for the migration sweep; the health sweep gets its own query with the status filter.
 - **Per hotel:** one RPC, `PropertyDO.readOpsHealth(nowMs)` (§3.2), with a 10 s timeout, at most 10 in flight. One slow or failing hotel never stops the sweep (AGENTS §2, hotel-wide loops): its failure is that hotel's `property.unreachable` reading.
 - **Once per sweep:** one grouped D1 query for pending commands, one D1 query for halted purge certificates since the watermark, and one `metrics()` call per DLQ binding.
-- **Ceiling:** the sweep is sized for up to 500 properties per run. Past that it must move into a Workflow with one step per page. That is the named trigger for the change; until then the cron handler is enough.
+- **Ceiling (amended 2026-12-08, scaling J2):** the cron no longer sweeps inline. `scheduled` calls `startOpsHealthSweep`, which creates one `OpsHealthWorkflow` instance per 5-minute slot (id `ops-health-<slot start>`); its steps are `read-page-<n>` (one page of hotels each) and `reconcile` (the state machine, delivery, writes and heartbeat of this section, unchanged). `runOpsHealthSweep` is the same two functions inline, used where `OPS_HEALTH_WORKFLOW` is not bound (local, tests). A slot is skipped while the previous instance is still running.
 - **Last step:** a GET to `OPS_HEARTBEAT_URL` when the sweep finishes (§6). If the sweep throws before the end, there is no heartbeat, and the external monitor pages.
 
 ### 3.2 `PropertyDO.readOpsHealth(nowMs)`

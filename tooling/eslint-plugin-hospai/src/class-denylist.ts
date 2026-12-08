@@ -62,6 +62,7 @@ export const CLASS_DENYLIST = [
   'MigrationSweepWorkflow',
   'NightAuditWorkflow',
   'OpsCopyWorkflow',
+  'OpsHealthWorkflow',
   'OrgDO',
   'OrgEntitlementDO',
   'OutboxPayloadTooLargeError',

@@ -12,11 +12,17 @@
  *
  * Counts and timestamps only: nothing in `detail` or a log line is a guest field or error text.
  * One failing hotel never stops the sweep. All D1 writes go in one `db.batch()`.
+ *
+ * Shape (scaling J2): the sweep is two shared functions. `readOpsHealthPage` reads one keyset page of
+ * hotels; `reconcileOpsHealth` merges the pages, runs the alert state machine, delivers and writes.
+ * The cron starts one `OpsHealthWorkflow` instance per 5-minute slot (`startOpsHealthSweep`), whose
+ * steps are `read-page-<n>` per page and a final `reconcile`. Where the Workflow is not bound
+ * (local tests, dev) `runOpsHealthSweep` runs the same two functions inline.
  */
 import { logInfo, logWarn, logError } from '@hospai/observability';
 import { STALE_ALARM_MS } from '@hospai/do-runtime';
 import { locationHintFromTimeZone, resolvePropertyStub } from '@hospai/tenant-router';
-import { isJurisdictionSimulate, type PmsEnv } from './env.js';
+import { isJurisdictionSimulate, type OpsHealthWorkflowParams, type PmsEnv } from './env.js';
 import {
   createAlertSink,
   pingHeartbeat,
@@ -28,6 +34,7 @@ import {
 import { mapPool } from './map-pool.js';
 import type { OpsHealth, PropertyDO } from './property-do.js';
 import { ensurePlatformSchema, getProperty, listLivePropertiesPage, type LivePropertyRow } from './registry.js';
+import { ensureWorkflowInstance } from './purge-workflow-create.js';
 
 export const OPS_HEALTH_RPC_TIMEOUT_MS = 10_000;
 export const OPS_HEALTH_CONCURRENCY = 10;
@@ -59,7 +66,7 @@ export const OPS_SIGNALS = {
 /** Signals that need N consecutive sweeps before they open. Everything else opens at once. */
 const THRESHOLDS: Record<string, number> = { [OPS_SIGNALS.propertyUnreachable]: 2 };
 
-type Firing = {
+export type Firing = {
   alertKey: string;
   signal: string;
   severity: AlertSeverity;
@@ -102,7 +109,23 @@ export type OpsSweepOptions = {
    * untouched. Production passes nothing and sweeps every live hotel.
    */
   scope?: (propertyId: string) => boolean;
+  /** Test seam: hotels per page. Production uses `OPS_HEALTH_PAGE_SIZE`. */
+  pageSize?: number;
 };
+
+/** One page of hotel readings. Small and JSON-safe: it is a Workflow step output. */
+export type OpsHealthPageResult = {
+  firings: Firing[];
+  /** `[propertyId, name]` for every hotel read on this page. */
+  names: Array<[string, string]>;
+  unreadable: string[];
+  /** Hotels read on this page (inside the scope). */
+  liveCount: number;
+  nextAfter: string | null;
+};
+
+/** Every page merged. Input to `reconcileOpsHealth`. */
+export type OpsHealthReadings = Omit<OpsHealthPageResult, 'nextAfter'>;
 
 /** Narrow shape of the Queues `metrics()` call; older workers-types do not declare it. */
 type QueueWithMetrics = { metrics?: () => Promise<{ backlogCount: number }> };
@@ -290,24 +313,39 @@ async function readDlqDepths(
 }
 
 /**
- * Entry point for the cron trigger. Exported so tests call it directly.
- * Throws when D1 itself fails, so no heartbeat goes out and the external monitor pages.
+ * Reads one keyset page of live hotels (`after` is the last property id of the previous page, or
+ * null for the first). Pure reads: no alert state is touched, so a Workflow step can retry it.
+ * Never throws for one bad hotel; a D1 failure does throw (the step retries, then the run fails and
+ * no heartbeat goes out).
  */
-export async function runOpsHealthSweep(
+export async function readOpsHealthPage(
   env: PmsEnv,
   nowMs: number,
-  opts: OpsSweepOptions = {},
-): Promise<OpsSweepResult> {
+  after: string | null,
+  opts: Pick<OpsSweepOptions, 'scope' | 'pageSize'> = {},
+): Promise<OpsHealthPageResult> {
   const obs = { moduleId: 'pms.core' as const };
-  const db = env.PLATFORM_DB;
-  await ensurePlatformSchema(db);
+  await ensurePlatformSchema(env.PLATFORM_DB);
+  const page = await listLivePropertiesPage(env, { limit: opts.pageSize ?? OPS_HEALTH_PAGE_SIZE, after });
+  const scope = opts.scope;
+  const rows = scope ? page.rows.filter((r) => scope(r.propertyId)) : page.rows;
+  const out: OpsHealthPageResult = {
+    firings: [],
+    names: rows.map((r) => [r.propertyId, r.name]),
+    unreadable: [],
+    liveCount: rows.length,
+    nextAfter: page.nextAfter,
+  };
+  if (rows.length === 0) return out;
 
-  // ---- once-per-sweep reads -------------------------------------------------------------
+  // Pending commands for this page's id range only, so no step carries a fleet-wide map.
   const pendingByProperty = new Map<string, { count: number; oldestEnqueuedMs: number | null }>();
-  const pendingRes = await db
+  const pendingRes = await env.PLATFORM_DB
     .prepare(
-      `SELECT property_id, COUNT(*) AS n, MIN(enqueued_at) AS oldest FROM pending_command_open GROUP BY property_id`,
+      `SELECT property_id, COUNT(*) AS n, MIN(enqueued_at) AS oldest FROM pending_command_open
+       WHERE property_id >= ? AND property_id <= ? GROUP BY property_id`,
     )
+    .bind(page.rows[0]!.propertyId, page.rows[page.rows.length - 1]!.propertyId)
     .all<{ property_id: string; n: number; oldest: string | null }>();
   for (const r of pendingRes.results ?? []) {
     const ms = r.oldest ? Date.parse(r.oldest) : NaN;
@@ -316,6 +354,147 @@ export async function runOpsHealthSweep(
       oldestEnqueuedMs: Number.isNaN(ms) ? null : ms,
     });
   }
+
+  const simulateJurisdiction = isJurisdictionSimulate(env);
+  const readOne = async (row: LivePropertyRow): Promise<void> => {
+    try {
+      const stub = resolvePropertyStub(
+        env.PROPERTY_DO,
+        {
+          orgId: row.orgId,
+          propertyId: row.propertyId,
+          jurisdiction: row.jurisdiction,
+          locationHint: locationHintFromTimeZone(row.timeZone),
+        },
+        { simulateJurisdiction },
+      ) as DurableObjectStub<PropertyDO>;
+      const health = await withTimeout(stub.readOpsHealth(nowMs), OPS_HEALTH_RPC_TIMEOUT_MS);
+      out.firings.push(
+        ...evaluateHealth(row, health, nowMs, pendingByProperty.get(row.propertyId)),
+      );
+    } catch (e) {
+      out.unreadable.push(row.propertyId);
+      logWarn(
+        { ...obs, orgId: row.orgId, propertyId: row.propertyId },
+        {
+          msg: 'ops.property_unreadable',
+          error_name: e instanceof Error ? e.name : 'unknown',
+          timed_out: e instanceof Error && e.message === 'ops_health_timeout',
+        },
+      );
+      out.firings.push({
+        alertKey: alertKey(OPS_SIGNALS.propertyUnreachable, row.propertyId),
+        signal: OPS_SIGNALS.propertyUnreachable,
+        severity: 'critical',
+        orgId: row.orgId,
+        propertyId: row.propertyId,
+        detail: { reason: e instanceof Error && e.message === 'ops_health_timeout' ? 'timeout' : 'error' },
+        threshold: THRESHOLDS[OPS_SIGNALS.propertyUnreachable]!,
+      });
+    }
+  };
+  await mapPool(rows, OPS_HEALTH_CONCURRENCY, readOne);
+  return out;
+}
+
+/** Folds page results (in page order) into one `OpsHealthReadings`. */
+export function mergeOpsHealthPages(pages: readonly OpsHealthPageResult[]): OpsHealthReadings {
+  const merged: OpsHealthReadings = { firings: [], names: [], unreadable: [], liveCount: 0 };
+  for (const p of pages) {
+    merged.firings.push(...p.firings);
+    merged.names.push(...p.names);
+    merged.unreadable.push(...p.unreadable);
+    merged.liveCount += p.liveCount;
+  }
+  return merged;
+}
+
+/**
+ * Inline sweep: every page, then reconcile, in this one invocation. Used where no Workflow is bound
+ * (local tests, dev) and by tests directly. Throws when D1 itself fails, so no heartbeat goes out
+ * and the external monitor pages.
+ */
+export async function runOpsHealthSweep(
+  env: PmsEnv,
+  nowMs: number,
+  opts: OpsSweepOptions = {},
+): Promise<OpsSweepResult> {
+  const pages: OpsHealthPageResult[] = [];
+  let after: string | null = null;
+  do {
+    const page: OpsHealthPageResult = await readOpsHealthPage(env, nowMs, after, opts);
+    pages.push(page);
+    after = page.nextAfter;
+  } while (after !== null);
+  return reconcileOpsHealth(env, nowMs, mergeOpsHealthPages(pages), opts);
+}
+
+// ---- Workflow start (cron) ------------------------------------------------------------------
+
+export const OPS_HEALTH_SLOT_MS = 5 * 60_000;
+/** Slots (30 minutes) the cron looks back for a sweep that is still running before it starts one. */
+export const OPS_HEALTH_LOOKBACK_SLOTS = 6;
+const ACTIVE_WORKFLOW_STATUSES = new Set(['queued', 'running', 'paused', 'waiting', 'waitingForPause']);
+
+/** `ops-health-20261208T101500Z` for the 5-minute slot that holds `nowMs`. Ids allow no `:` or `.`. */
+export function opsHealthInstanceId(nowMs: number): string {
+  const slotStart = Math.floor(nowMs / OPS_HEALTH_SLOT_MS) * OPS_HEALTH_SLOT_MS;
+  return `ops-health-${new Date(slotStart).toISOString().replace(/[-:]/g, '').replace('.000', '')}`;
+}
+
+export type OpsSweepStart =
+  | { mode: 'workflow'; instanceId: string; started: boolean; skipped?: 'previous_running' }
+  | { mode: 'inline'; result: OpsSweepResult };
+
+/**
+ * Cron entry point. With `OPS_HEALTH_WORKFLOW` bound it creates one Workflow instance per slot
+ * (deterministic id, so a duplicate cron fire finds the instance and starts nothing). It does not
+ * start a sweep while the previous slot's instance is still active: two sweeps reconciling at once
+ * could both see a trigger as unsent. Skipping sends no heartbeat from that slot, which is what
+ * the external monitor pages on if sweeps stay stuck. Without the binding it sweeps inline.
+ */
+export async function startOpsHealthSweep(env: PmsEnv, nowMs: number): Promise<OpsSweepStart> {
+  const workflow = env.OPS_HEALTH_WORKFLOW as Workflow<OpsHealthWorkflowParams> | undefined;
+  if (!workflow) return { mode: 'inline', result: await runOpsHealthSweep(env, nowMs) };
+
+  const instanceId = opsHealthInstanceId(nowMs);
+  // Look back several slots, not one: a slot skipped behind a long sweep creates no instance, so
+  // "one slot back" alone would let the slot after it start beside the sweep that is still running.
+  for (let back = 1; back <= OPS_HEALTH_LOOKBACK_SLOTS; back++) {
+    const previousId = opsHealthInstanceId(nowMs - back * OPS_HEALTH_SLOT_MS);
+    if (previousId === instanceId) continue;
+    let previousActive = false;
+    try {
+      const status = await (await workflow.get(previousId)).status();
+      previousActive = ACTIVE_WORKFLOW_STATUSES.has(status.status);
+    } catch {
+      // No instance for that slot (first run, a skipped slot, or it aged out): nothing to wait for.
+    }
+    if (previousActive) {
+      logWarn({ moduleId: 'pms.core' }, { msg: 'ops.sweep_skipped_previous_running', instance_id: instanceId });
+      return { mode: 'workflow', instanceId, started: false, skipped: 'previous_running' };
+    }
+  }
+  const outcome = await ensureWorkflowInstance(workflow, { id: instanceId, params: { nowMs } });
+  return { mode: 'workflow', instanceId, started: outcome === 'created' };
+}
+
+/**
+ * Everything after the hotel reads: once-per-sweep D1 reads (existing alerts, halted purge
+ * certificates, DLQ depth), the alert state machine, delivery, one batch of writes, heartbeat.
+ *
+ * Idempotent on the `ops_alert` table: it reads current rows first and a delivered trigger
+ * stamps `notified_at`, so a second run with the same readings sends nothing new.
+ */
+export async function reconcileOpsHealth(
+  env: PmsEnv,
+  nowMs: number,
+  readings: OpsHealthReadings,
+  opts: Pick<OpsSweepOptions, 'fetch' | 'scope'> = {},
+): Promise<OpsSweepResult> {
+  const obs = { moduleId: 'pms.core' as const };
+  const db = env.PLATFORM_DB;
+  await ensurePlatformSchema(db);
 
   const watermarkRow = await db
     .prepare(`SELECT value FROM ops_sweep_state WHERE name = ?`)
@@ -344,66 +523,9 @@ export async function runOpsHealthSweep(
 
   const dlq = await readDlqDepths(env);
 
-  // ---- per-hotel reads ------------------------------------------------------------------
-  const firings: Firing[] = [...dlq.firing];
-  const names = new Map<string, string>();
-  const unreadable = new Set<string>();
-  const live = new Set<string>();
-  const simulateJurisdiction = isJurisdictionSimulate(env);
-  let after: string | null = null;
-
-  const readOne = async (row: LivePropertyRow): Promise<void> => {
-    names.set(row.propertyId, row.name);
-    live.add(row.propertyId);
-    try {
-      const stub = resolvePropertyStub(
-        env.PROPERTY_DO,
-        {
-          orgId: row.orgId,
-          propertyId: row.propertyId,
-          jurisdiction: row.jurisdiction,
-          locationHint: locationHintFromTimeZone(row.timeZone),
-        },
-        { simulateJurisdiction },
-      ) as DurableObjectStub<PropertyDO>;
-      const health = await withTimeout(stub.readOpsHealth(nowMs), OPS_HEALTH_RPC_TIMEOUT_MS);
-      firings.push(
-        ...evaluateHealth(row, health, nowMs, pendingByProperty.get(row.propertyId)),
-      );
-    } catch (e) {
-      unreadable.add(row.propertyId);
-      logWarn(
-        { ...obs, orgId: row.orgId, propertyId: row.propertyId },
-        {
-          msg: 'ops.property_unreadable',
-          error_name: e instanceof Error ? e.name : 'unknown',
-          timed_out: e instanceof Error && e.message === 'ops_health_timeout',
-        },
-      );
-      firings.push({
-        alertKey: alertKey(OPS_SIGNALS.propertyUnreachable, row.propertyId),
-        signal: OPS_SIGNALS.propertyUnreachable,
-        severity: 'critical',
-        orgId: row.orgId,
-        propertyId: row.propertyId,
-        detail: { reason: e instanceof Error && e.message === 'ops_health_timeout' ? 'timeout' : 'error' },
-        threshold: THRESHOLDS[OPS_SIGNALS.propertyUnreachable]!,
-      });
-    }
-  };
-
-  do {
-    const page: { rows: LivePropertyRow[]; nextAfter: string | null } = await listLivePropertiesPage(env, {
-      limit: OPS_HEALTH_PAGE_SIZE,
-      after,
-    });
-    await mapPool(
-      opts.scope ? page.rows.filter((r) => opts.scope!(r.propertyId)) : page.rows,
-      OPS_HEALTH_CONCURRENCY,
-      readOne,
-    );
-    after = page.nextAfter;
-  } while (after !== null);
+  const firings: Firing[] = [...dlq.firing, ...readings.firings];
+  const names = new Map<string, string>(readings.names);
+  const unreadable = new Set<string>(readings.unreadable);
 
   // Purge events: opens once per certificate, never auto-resolves.
   let newWatermark = watermark;
@@ -607,7 +729,7 @@ export async function runOpsHealthSweep(
   const heartbeat = await pingHeartbeat(env, opts.fetch);
 
   const result: OpsSweepResult = {
-    properties: live.size,
+    properties: readings.liveCount,
     unreachable: unreadable.size,
     opened,
     resolved: resolvedCount,

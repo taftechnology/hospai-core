@@ -1,7 +1,5 @@
 /** Idempotent Workflow create — prefer get-before-create over message-matching catches. */
 
-import type { PurgeWorkflowParams } from './env.js';
-
 /**
  * Ensure a Workflow instance exists for `opts.id`.
  *
@@ -12,9 +10,9 @@ import type { PurgeWorkflowParams } from './env.js';
  *
  * Real failures (missing binding, quota, rejected params) propagate — never swallowed.
  */
-export async function ensurePurgeWorkflowInstance(
-  workflow: Workflow<PurgeWorkflowParams>,
-  opts: { id: string; params: PurgeWorkflowParams },
+export async function ensureWorkflowInstance<P>(
+  workflow: Workflow<P>,
+  opts: { id: string; params: P },
 ): Promise<'created' | 'already_exists'> {
   try {
     await workflow.get(opts.id);
@@ -36,3 +34,6 @@ export async function ensurePurgeWorkflowInstance(
     }
   }
 }
+
+/** The purge call sites keep this name. Same function, any params type. */
+export const ensurePurgeWorkflowInstance = ensureWorkflowInstance;

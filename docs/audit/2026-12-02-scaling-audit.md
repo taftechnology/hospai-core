@@ -214,7 +214,7 @@ Dropped, with the reason:
 
 **Fix direction:** the §4.3 KV projection of permissions (or a short Worker-side cache, same TTL decision as P1). This is the same security trade-off as P1: a revoked user keeps access until the TTL expires. Decide both in one spec.
 
-**Status: decided in the [2026-12-08 spec](../superpowers/specs/2026-12-08-registry-cache-read-replicas-design.md) §5; built at slot 10.** Reads may use a 60 s per-isolate role cache (allowed results only); writes always call `OrgDO.assertPermission`.
+**Status: built 2026-12-08 per spec §5; deployed to staging with this change.** `requirePermission` keeps a per-isolate role cache (`role-cache.ts`: key `orgId:userId:propertyId|org`, 60 s TTL, 2,000 entries, allowed results only) that read-intent requests use after the scope check, applying `ROLE_GRANTS` to the cached role; writes always call `OrgDO.assertPermission`, and the membership handlers invalidate this isolate's entries. Characterization spec: `apps/pms-core/test/role-cache.spec.ts`.
 
 ### O2. OrgDO and OrgEntitlementDO get no location hint
 

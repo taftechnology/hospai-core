@@ -14,6 +14,7 @@ import type { OrgEntitlementDO } from './org-entitlement-do.js';
 import type { PropertyDO } from './property-do.js';
 import { getOrg, getProperty, insertProperty, upsertOrg, assertTenantActive } from './registry.js';
 import { indexUserOrg } from './user-org-index.js';
+import { invalidateRoleCache } from './role-cache.js';
 
 export type ProvisionPropertyOptions = {
   /**
@@ -130,6 +131,7 @@ async function syncOrgAndPropertyDo(
   // gets its owner from `ops.add_org_owner`.
   if (actor.kind === 'user') {
     await org.ensureMember(actor.userId, 'owner');
+    invalidateRoleCache({ orgId: property.orgId, userId: actor.userId });
     await indexUserOrg(env, actor.userId, property.orgId);
   }
   await org.upsertPropertyRef({

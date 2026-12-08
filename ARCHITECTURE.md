@@ -426,6 +426,8 @@ a DO is one instance in one place. Org data is read-heavy, so:
   spec](docs/superpowers/specs/2026-12-08-registry-cache-read-replicas-design.md) (a read may
   be 60 s old, a write reads current state), read through D1 replicas; the KV projection
   follows only if a measured miss rate needs it.
+  Permissions follow the same rule: a read may use a per-isolate role cache (60 s, allowed
+  results only, `role-cache.ts`); a write always asks OrgDO.
 - OrgDO keeps an in-memory read cache, valid for the lifetime of the instance
 - anything needing a genuine cross-org scan goes to the Iceberg warehouse, never to OrgDO
 

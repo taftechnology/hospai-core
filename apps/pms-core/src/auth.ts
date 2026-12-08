@@ -1,9 +1,15 @@
 import { createClerkClient } from '@clerk/backend';
 import { resolveOrgStub } from '@hospai/tenant-router';
-import type { Permission } from '@hospai/contracts';
+import {
+  isOrgScopedPermission,
+  isPropertyScopedPermission,
+  ROLE_GRANTS,
+  type Permission,
+} from '@hospai/contracts';
 
 import { isDevActorAllowed, type PmsEnv } from './env.js';
 import type { OrgDO } from './org-do.js';
+import { deleteCachedRole, getCachedRole, roleCacheKey, setCachedRole } from './role-cache.js';
 
 const DEV_ACTOR_HEADER = 'x-dev-actor';
 
@@ -111,20 +117,46 @@ export async function resolveActor(request: Request, env: PmsEnv): Promise<Actor
   return { userId, source: 'clerk' };
 }
 
-/** Caller must have confirmed org/property exists in D1 via resolveTenant. */
+/**
+ * Caller must have confirmed org/property exists in D1 via resolveTenant.
+ *
+ * `intent: 'read'` (GET/HEAD or a `readIntent` route) may use the per-isolate role cache (O1,
+ * spec 2026-12-08 §5): scope is checked first, then a cached role is matched against
+ * `ROLE_GRANTS`. A write (the default) always asks the OrgDO and refreshes or drops the entry.
+ */
 export async function requirePermission(
   env: PmsEnv,
   orgId: string,
   propertyId: string | null,
   userId: string,
   permission: Permission,
+  intent: 'read' | 'write' = 'write',
 ): Promise<Response | null> {
+  const forbidden = () => Response.json({ error: 'forbidden', permission }, { status: 403 });
+  // Same order as OrgDO.assertPermission: scope first, never cached, answered locally.
+  if (
+    (isOrgScopedPermission(permission) && propertyId !== null) ||
+    (isPropertyScopedPermission(permission) && propertyId === null)
+  ) {
+    return forbidden();
+  }
+
+  const key = roleCacheKey(orgId, userId, propertyId);
+  if (intent === 'read') {
+    const role = getCachedRole(key);
+    if (role !== undefined) return ROLE_GRANTS[role].includes(permission) ? null : forbidden();
+  }
+
   const org = resolveOrgStub(env.ORG_DO, { orgId }) as DurableObjectStub<OrgDO>;
   const result = await org.assertPermission({ userId, propertyId, permission });
-  if (result.ok) return null;
+  if (result.ok) {
+    setCachedRole(key, result.role);
+    return null;
+  }
+  // A denial is never cached; a write that is refused also drops any entry this isolate holds.
+  deleteCachedRole(key);
   if (result.error === 'not_member') {
     return Response.json({ error: 'not_found' }, { status: 404 });
   }
-  return Response.json({ error: 'forbidden', permission }, { status: 403 });
+  return forbidden();
 }
-

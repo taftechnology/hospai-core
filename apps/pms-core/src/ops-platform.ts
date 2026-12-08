@@ -78,6 +78,7 @@ import { provisionProperty, resolvePropertyFromRegistry } from './provision.js';
 import { ensurePlatformSchema, getOrg, getProperty } from './registry.js';
 import { invalidateRegistry } from './registry-cache.js';
 import { indexUserOrg } from './user-org-index.js';
+import { invalidateRoleCache } from './role-cache.js';
 
 // ---------------------------------------------------------------------------------------------
 // Result shapes (plain data: they cross the service-binding RPC boundary)
@@ -750,6 +751,7 @@ export async function addOrgOwner(
       const stub = resolveOrgStub(env.ORG_DO, { orgId }) as DurableObjectStub<OrgDO>;
       await stub.ensureMetaOrgId(orgId);
       await stub.ensureMember(userId, 'owner');
+      invalidateRoleCache({ orgId, userId });
       await indexUserOrg(env, userId, orgId);
       return null;
     } catch (e) {

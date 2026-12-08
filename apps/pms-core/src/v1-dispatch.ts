@@ -302,6 +302,7 @@ import { COPILOT_HIDDEN_NAME, guestRefsOf, nameFromBatchEntry, scrubGuestRefs } 
 import { runCopilot, type CopilotToolOutcome } from './copilot-run.js';
 import type { OrgEntitlementDO } from './org-entitlement-do.js';
 import { authorizedParties, resolveActor, requirePermission, type Actor } from './auth.js';
+import { invalidateRoleCache } from './role-cache.js';
 import { secureResponse } from './security-headers.js';
 import { isScanContentType, scanFilename, sha256Hex } from './guest-documents.js';
 import { parseRequestJson } from './parse-request-json.js';
@@ -731,6 +732,7 @@ async function handlePostOrgs(ctx: V1DispatchContext): Promise<Response> {
   const org = resolveOrgStub(ctx.env.ORG_DO, { orgId: body.orgId }) as DurableObjectStub<OrgDO>;
   await org.ensureMetaOrgId(body.orgId);
   await org.ensureMember(ctx.actor.userId, 'owner');
+  invalidateRoleCache({ orgId: body.orgId, userId: ctx.actor.userId });
   await indexUserOrg(ctx.env, ctx.actor.userId, body.orgId);
   return json({ orgId: body.orgId, name: body.name }, 201);
 }
@@ -3911,6 +3913,7 @@ async function handleCreateOrgMember(ctx: V1DispatchContext): Promise<Response> 
       role: body.role,
       mode: 'create',
     });
+    invalidateRoleCache({ orgId, userId: looked.userId });
     if (!result.ok) {
       if (result.error === 'already_member') {
         return alreadyMemberResponse(looked.userId, result.role);
@@ -3943,6 +3946,7 @@ async function handleUpdateOrgMember(ctx: V1DispatchContext): Promise<Response> 
       role: body.role,
       mode: 'update',
     });
+    invalidateRoleCache({ orgId, userId: targetUserId });
     if (!result.ok) return membershipErrorResponse(result.error, 'org:manage');
     await indexUserOrg(ctx.env, result.userId, orgId);
     return json(
@@ -3968,6 +3972,7 @@ async function handleDeleteOrgMember(ctx: V1DispatchContext): Promise<Response> 
   const actor = { kind: 'user' as const, userId: ctx.actor.userId };
   try {
     const result = await org.removeOrgMember(actor, targetUserId);
+    invalidateRoleCache({ orgId, userId: targetUserId });
     if (!result.ok) return membershipErrorResponse(result.error, 'org:manage');
     await unindexUserOrgIfNoMembership(ctx.env, result.userId, orgId, () =>
       org.hasAnyMembership(result.userId),
@@ -4035,6 +4040,10 @@ async function handleCreatePropertyMember(ctx: V1DispatchContext): Promise<Respo
       role: body.role,
       mode: 'create',
     });
+    invalidateRoleCache({
+      orgId: resolvedCtx.property.orgId,
+      userId: looked.userId,
+    });
     if (!result.ok) {
       if (result.error === 'already_member') {
         return alreadyMemberResponse(looked.userId, result.role);
@@ -4074,6 +4083,10 @@ async function handleUpdatePropertyMember(ctx: V1DispatchContext): Promise<Respo
       role: body.role,
       mode: 'update',
     });
+    invalidateRoleCache({
+      orgId: resolvedCtx.property.orgId,
+      userId: targetUserId,
+    });
     if (!result.ok) return membershipErrorResponse(result.error, 'staff:write');
     await indexUserOrg(ctx.env, result.userId, resolvedCtx.property.orgId);
     return json(
@@ -4103,6 +4116,7 @@ async function handleDeletePropertyMember(ctx: V1DispatchContext): Promise<Respo
   const actor = { kind: 'user' as const, userId: ctx.actor.userId };
   try {
     const result = await org.removePropertyMember(actor, propertyId, targetUserId);
+    invalidateRoleCache({ orgId: resolvedCtx.property.orgId, userId: targetUserId });
     if (!result.ok) return membershipErrorResponse(result.error, 'staff:write');
     await unindexUserOrgIfNoMembership(ctx.env, result.userId, resolvedCtx.property.orgId, () =>
       org.hasAnyMembership(result.userId),
@@ -15281,6 +15295,7 @@ export async function dispatchV1(
     tenant.propertyId,
     actor.userId,
     route.permission,
+    isReadMethod(request.method) || route.readIntent === true ? 'read' : 'write',
   );
 
   if (feature) {

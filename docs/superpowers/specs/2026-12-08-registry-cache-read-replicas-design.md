@@ -1,7 +1,7 @@
 # Registry cache, read replicas and the permission cache (scaling P1, P2, O1)
 
 **Date:** 2026-12-08
-**Status:** Accepted defaults below. P1 + P2 (Part A) are built now; O1 (Part B) is decided here and built at its own slot in the scaling order.
+**Status:** Accepted defaults below. P1 + P2 (Part A) and O1 (Part B) are built (2026-12-08).
 **Audit:** [2026-12-02 scaling audit](../../audit/2026-12-02-scaling-audit.md) P1 ("needs a spec"), P2 ("with P1"), O1 ("same security trade-off as P1 … decide both in one spec").
 **Sources:** `ARCHITECTURE.md` §4.3 (KV projection plan), §6.3 (entitlement snapshot), §6.4 (kill switch); [ops platform](./2026-11-22-ops-platform-design.md) §7 (suspension: read-only, not blacked out); [purge workflow](./2026-08-12-purge-workflow-design.md); [audit phase C](./2026-08-15-audit-phase-c-security-design.md) (`PermissionDoCache`, re-auth interval); Cloudflare D1 read replication and Sessions API (`withSession`).
 
@@ -97,12 +97,12 @@ New module `apps/pms-core/src/registry-cache.ts`:
 - **Freshness of `current`.** "Current" means the nearest replica. A status change reaches writes within replication lag. Cloudflare does not publish a bound for that lag. After replication is turned on, staging measures it with suspend, then write, timed against the primary, and the result is recorded in the audit. If the measured lag is ever unacceptable, the fix is to move write-intent org reads to `first-primary`, which is a one-line change, at the cost of the cross-Pacific read on writes only.
 - **Turning it on is a Cloudflare setting, not a code change.** The code works whether replication is on or off: with replication off, sessions read the primary. Turning replication on for `hospai-platform-staging`, and later for production, needs the owner's approval each time. It is done with the D1 database settings API or the dashboard. It is not part of the deploy workflow.
 
-## 5. Part B — O1: the permission check (decided now, built at slot 10)
+## 5. Part B — O1: the permission check (built 2026-12-08)
 
 - **Reads:** `requirePermission` consults a per-isolate role cache before calling `OrgDO.assertPermission`. The cache keys on `orgId:userId:propertyId|org`, has a 60 s TTL, holds **only allowed results** (a role, not a denial, so a new grant works at once), and uses the same size cap and eviction as §3.2. The cached value is the role. `ROLE_GRANTS` is applied to it each time, so one entry serves every permission. `scope_mismatch` is checked before the cache and is never cached.
 - **Writes:** call `OrgDO.assertPermission` every time, as today. Revoking a member stops their writes at once. Inside PropertyDO, `gatePermission` keeps its `PermissionDoCache` unchanged.
 - **Effect:** read traffic, the bulk of desk traffic (board, tape, lists, polling), stops reaching the OrgDO. Write traffic and guest decrypts still go there.
-- **Not built now.** The scaling order puts O1 at slot 10 ("at hundreds of hotels per org"). The audit's rule is one item per change-set, and this spec fixes what that change will do, so it needs no new decision. ARCHITECTURE §4.3's KV projection of permissions stays the long-term plan if a chain outgrows this.
+- **Built 2026-12-08** (`role-cache.ts`, `requirePermission`). Membership handlers call `invalidateRoleCache` in the isolate that served them; the guarantee is still the TTL. ARCHITECTURE §4.3's KV projection of permissions stays the long-term plan if a chain outgrows this.
 
 ## 6. Tests (fail first where marked)
 

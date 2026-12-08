@@ -190,7 +190,10 @@ describe('the backfill is one-off', () => {
     expect(b.rowsRead).toBeLessThan(40);
     const sa = await measured(small, (o) => o.searchGuests(TEST_OWNER_ACTOR, PROPERTY, { q: 'Lovelace', limit: 25 }));
     const sb = await measured(large, (o) => o.searchGuests(TEST_OWNER_ACTOR, PROPERTY, { q: 'Lovelace', limit: 25 }));
-    expect(sb.rowsRead).toBe(sa.rowsRead);
+    // The hash lookup may read one more index entry than it returns: SQLite steps past the match
+    // unless it is the last entry in the index, and the hashes are random per org key. That edge
+    // is seen with one guest as often as with 3,001, so allow it; growth with guests would not fit.
+    expect(Math.abs(sb.rowsRead - sa.rowsRead)).toBeLessThanOrEqual(1);
     expect(sb.rowsRead).toBeLessThan(40);
   });
 

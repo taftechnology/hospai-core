@@ -59,5 +59,17 @@ export function zonedWallClockMs(dateStr: string, timeZone: string, hh: number, 
     break;
   }
 
+  // Gap: the requested wall time does not exist, and the guess can land past the first real
+  // instant after it (Europe/London 01:30 on 2026-03-29 came out as 02:30 BST, not 02:00 BST).
+  // Step back to the earliest instant on that date whose local time is at or after the request.
+  const atOrAfterRequest = (l: { year: number; month: number; day: number; hour: number; minute: number }) =>
+    l.year === y && l.month === mo + 1 && l.day === d && (l.hour > hh || (l.hour === hh && l.minute >= mm));
+  const landed = readLocal(candidate);
+  if (!(landed.hour === hh && landed.minute === mm) && atOrAfterRequest(landed)) {
+    for (let i = 0; i < 180 && atOrAfterRequest(readLocal(candidate - 60_000)); i++) {
+      candidate -= 60_000;
+    }
+  }
+
   return candidate;
 }

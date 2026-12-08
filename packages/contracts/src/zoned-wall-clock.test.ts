@@ -76,8 +76,29 @@ describe('zonedWallClockMs (N1)', () => {
       assert: (ms: number) => {
         const p = localParts(ms, 'Europe/Berlin');
         expect(ymdFromParts(p)).toBe('2026-03-29');
-        expect(p.hour).toBeGreaterThanOrEqual(2);
-        expect(p.hour * 60 + p.minute).toBeGreaterThanOrEqual(2 * 60);
+        // AGENTS.md §2: spring-forward gap → next real instant (03:00 CEST).
+        expect(p.hour).toBe(3);
+        expect(p.minute).toBe(0);
+      },
+    },
+    {
+      name: 'London spring 2026-03-29 01:30 → 02:00 BST, the next real instant (not 02:30)',
+      zone: 'Europe/London',
+      date: '2026-03-29',
+      hh: 1,
+      mm: 30,
+      assert: (ms: number) => {
+        expect(new Date(ms).toISOString()).toBe('2026-03-29T01:00:00.000Z');
+      },
+    },
+    {
+      name: 'Kolkata (no DST) 2026-03-29 01:30 is exact',
+      zone: 'Asia/Kolkata',
+      date: '2026-03-29',
+      hh: 1,
+      mm: 30,
+      assert: (ms: number) => {
+        expect(new Date(ms).toISOString()).toBe('2026-03-28T20:00:00.000Z');
       },
     },
     {

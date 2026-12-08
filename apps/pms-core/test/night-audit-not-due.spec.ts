@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { INVALID_AUDIT_TIME, NIGHT_AUDIT_NOT_DUE } from '@hospai/contracts';
 import { parseLogLine } from '@hospai/observability';
 import { enumerateHorizonDates } from '@hospai/pms-inventory';
-import { NIGHT_AUDIT_STEPS, nextAuditRunAtMs } from '../src/property-do';
+import { NIGHT_AUDIT_STEPS, nextAuditRunAtMs, nightAuditSpreadMs } from '../src/property-do';
 import { NightAuditWorkflow } from '../src/night-audit-workflow';
 import { provisionProperty, resolvePropertyFromRegistry } from '../src/provision';
 import { ensurePlatformSchema } from '../src/registry';
@@ -97,7 +97,8 @@ describe('night audit schedule never targets the business day it closes (C)', ()
     expect(await stub.readBusinessDate()).toBe('2026-11-22');
     await stub.ensureNightAuditSchedule('UTC', instant);
     const schedule = await stub.getAlarmSchedule('night-audit');
-    expect(new Date(schedule!.nextRunAt).toISOString()).toBe('2026-11-23T02:00:00.000Z');
+    // J1: the configured time is the earliest start; the stable per-property spread follows it.
+    expect(schedule!.nextRunAt).toBe(Date.parse('2026-11-23T02:00:00.000Z') + nightAuditSpreadMs(name));
   });
 
   it('catching up (business date behind today) still targets today or later, never the past', () => {
@@ -236,7 +237,8 @@ describe('a COMPLETED roll counts only if the date moved (B)', () => {
 
 describe('no-progress spin guard (D)', () => {
   it('a run that leaves the business date unchanged does not schedule "now"', async () => {
-    const { stub } = await provisionedPropertyStub(`na-spin-${crypto.randomUUID()}`, 'UTC', 'USD');
+    const spinName = `na-spin-${crypto.randomUUID()}`;
+    const { stub } = await provisionedPropertyStub(spinName, 'UTC', 'USD');
     const today = (await stub.readBusinessDate())!;
     const d = addCalendarDays(today, -1);
     await stub.setBusinessDateForTest(d);
@@ -255,7 +257,7 @@ describe('no-progress spin guard (D)', () => {
 
     await stub.rescheduleNightAudit(d); // the run "closed" d, yet bd is still d
     const schedule = await stub.getAlarmSchedule('night-audit');
-    const expected = nextAuditRunAtMs('UTC', '02:00', new Date(), d);
+    const expected = nextAuditRunAtMs('UTC', '02:00', new Date(), d, nightAuditSpreadMs(spinName));
     expect(schedule!.nextRunAt).toBe(expected);
     expect(schedule!.nextRunAt).toBeGreaterThan(Date.now());
 

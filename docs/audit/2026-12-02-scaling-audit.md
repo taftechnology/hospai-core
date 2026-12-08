@@ -234,6 +234,8 @@ All hotels in one time zone start their audit in the same minute (India is one t
 
 **Fix:** a stable per-property offset of a few minutes (e.g. hash of `propertyId` → 0–15 min), computed with the two-pass zoned time helper (AGENTS.md §2, `zonedMidnightMs`). Add DST cases.
 
+**Status: built 2026-12-08; deployed to staging with this change.** `nightAuditSpreadMs(propertyId)` (FNV-1a 32-bit, `% 15`) gives each property a stable 0 to 14 minute offset, added to the base occurrence that `zonedWallClockMs` computes (two-pass; a DST gap still resolves to the next real instant, then the spread is added). Every scheduled-occurrence call site in `PropertyDO` passes it (provisioning, config reschedule, post-run reschedule, alarm bump). Catch-up runs ("behind, so fire now") are not delayed. The configured `pms.night_audit.audit_time` is now the earliest start; the audit begins within 15 minutes after it. The business-date rule is still decided on the base occurrence.
+
 ### J2. Health sweep checks every hotel in one cron invocation
 
 `ops-health-sweep.ts` iterates every property inside one scheduled run. **Estimate:** runs out of time somewhere in the low thousands of hotels. **Fix:** fan out through a Queue or Workflow in batches.

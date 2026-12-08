@@ -1766,7 +1766,10 @@ sales. Treat it as a scoped expansion with its own review, not a new jurisdictio
 
 Each PropertyDO registers a `night-audit` schedule with its `AlarmScheduler` (§4.4) for its
 next business-date rollover. The handler starts a Workflow and returns immediately — the
-15-minute alarm wall time is never the constraint.
+15-minute alarm wall time is never the constraint. The configured `audit_time` is the
+earliest start: each property adds a stable 0 to 14 minute offset (hash of `propertyId`,
+scaling audit J1) so hotels in one time zone do not all start in the same minute. Catch-up
+runs ("behind, fire now") are not delayed.
 
 The Workflow does the real work — post room charges, no-show processing, roll business date,
 close-out reports — with durable execution and resumability.

@@ -2010,15 +2010,33 @@ export function nextAuditRunAtMs(
   auditTime: string,
   instant: Date,
   businessDate?: string | null,
+  spreadMs = 0,
 ): number {
   const [hh, mm] = auditTime.split(':').map(Number);
   const today = enumerateHorizonDates(timeZone, instant, 1)[0]!;
   const dayAfterBusinessDate = businessDate ? enumerateFromDate(businessDate, 2)[1]! : null;
   const firstDay = dayAfterBusinessDate && dayAfterBusinessDate > today ? dayAfterBusinessDate : today;
-  const candidate = zonedWallClockMs(firstDay, timeZone, hh!, mm!);
+  const candidate = zonedWallClockMs(firstDay, timeZone, hh!, mm!) + spreadMs;
   if (candidate > instant.getTime()) return candidate;
   const nextDay = enumerateFromDate(firstDay, 2)[1]!;
-  return zonedWallClockMs(nextDay, timeZone, hh!, mm!);
+  return zonedWallClockMs(nextDay, timeZone, hh!, mm!) + spreadMs;
+}
+
+/** Width of the per-property night-audit start spread (scaling audit J1). */
+export const NIGHT_AUDIT_SPREAD_MINUTES = 15;
+
+/**
+ * Stable per-property offset (whole minutes 0..14, in ms) added after the configured
+ * audit time so hotels in one time zone do not all start at the same instant. FNV-1a
+ * 32-bit over UTF-16 code units; deterministic, no randomness, no clock.
+ */
+export function nightAuditSpreadMs(propertyId: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < propertyId.length; i += 1) {
+    h ^= propertyId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h % NIGHT_AUDIT_SPREAD_MINUTES) * 60_000;
 }
 
 /** Fixed inventory for VERIFY — DO SQLite forbids dynamic table identifiers (SQLITE_AUTH). */
@@ -3115,7 +3133,13 @@ export class PropertyDO extends DurableObject<PmsEnv> {
    */
   async ensureNightAuditSchedule(timeZone: string, instant: Date): Promise<void> {
     const auditTime = (await this.readConfig('pms.night_audit.audit_time')) as string;
-    const nextRunAt = nextAuditRunAtMs(timeZone, auditTime, instant, this.readBusinessDateSync());
+    const nextRunAt = nextAuditRunAtMs(
+      timeZone,
+      auditTime,
+      instant,
+      this.readBusinessDateSync(),
+      this.nightAuditSpreadSync(),
+    );
     this.scheduler.upsertSchedule('night-audit', nextRunAt);
     await this.scheduler.armFromTable();
   }
@@ -3199,9 +3223,21 @@ export class PropertyDO extends DurableObject<PmsEnv> {
     const nextRunAt =
       businessDate < today && !noProgress
         ? now
-        : nextAuditRunAtMs(timeZone, this.readAuditTimeSync(), new Date(now), businessDate);
+        : nextAuditRunAtMs(
+            timeZone,
+            this.readAuditTimeSync(),
+            new Date(now),
+            businessDate,
+            this.nightAuditSpreadSync(),
+          );
     this.scheduler.upsertSchedule('night-audit', nextRunAt);
     return true;
+  }
+
+  /** Stable J1 spread for this property; 0 when the id is not stored yet. */
+  private nightAuditSpreadSync(): number {
+    const id = this.getPropertyIdSync();
+    return id ? nightAuditSpreadMs(id) : 0;
   }
 
   /** Sync raw read of `pms.night_audit.audit_time`, falling back to the register default. */
@@ -3380,6 +3416,7 @@ export class PropertyDO extends DurableObject<PmsEnv> {
             this.readAuditTimeSync(),
             new Date(),
             this.readBusinessDateSync(),
+            this.nightAuditSpreadSync(),
           );
           this.scheduler.upsertSchedule('night-audit', nextRunAt);
         }
